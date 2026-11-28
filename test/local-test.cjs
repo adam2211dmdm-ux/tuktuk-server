@@ -1,0 +1,603 @@
+// test/local-test.cjs — tests for the TukTuk v2 online server.
+// Two layers:
+//   (A) pure-logic tests in-process (lib/logic.js — no I/O), and
+//   (B) live HTTP tests against test/serve.cjs on localhost, which
+//       serves the real api/ handlers on the in-memory store.
+// v2.3: /api/state, /api/action and /api/idphoto are ENVELOPED
+// (lib/crypto.js) — the HTTP helpers below encrypt requests and
+// decrypt responses. /api/health stays plain.
+// Run: npm test   (or: node test/local-test.cjs)
+// Exit code 0 = all passed, 1 = any failure.
+//
+// The test key below is a FIXED TEST-ONLY key (0x11…/0x22…) — it is
+// NOT the real TUKTUK_ENC_KEY and must never be used in production.
+
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+
+// Test-only encryption key/IV (set before requiring lib/crypto and
+// before spawning serve.cjs, which inherits this process's env).
+process.env.TUKTUK_ENC_KEY = '11'.repeat(32);
+process.env.TUKTUK_ENC_IV = '22'.repeat(16);
+const crypto = require('../lib/crypto');
+const logic = require('../lib/logic');
+
+const PORT = 18731;
+const BASE = 'http://localhost:' + PORT;
+const ADMIN = logic.DEFAULT_ADMIN_HASH;
+const WRONG_HASH = '0'.repeat(64);
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+
+function check(name, cond, extra) {
+  if (cond) {
+    passed++;
+    console.log('  PASS ' + name);
+  } else {
+    failed++;
+    failures.push(name);
+    console.log('  FAIL ' + name + (extra !== undefined ? ' — ' + JSON.stringify(extra) : ''));
+  }
+}
+
+async function post(pathname, body) {
+  const res = await fetch(BASE + pathname, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  return { status: res.status, data };
+}
+
+async function get(pathname) {
+  const res = await fetch(BASE + pathname);
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  return { status: res.status, data };
+}
+
+// v2.3 encrypted helpers: encrypt the request body into an envelope
+// and decrypt the enveloped response back to the inner JSON. A plain
+// (unenveloped) error body — 503 / bad_envelope / bad_signature —
+// has no "data" field and is returned as-is.
+function decryptResponse(data) {
+  if (data && typeof data === 'object' && typeof data.data === 'string') {
+    return JSON.parse(crypto.decryptEnvelope(data));
+  }
+  return data;
+}
+
+async function encPost(pathname, body) {
+  const r = await post(pathname, crypto.encryptEnvelope(JSON.stringify(body)));
+  return { status: r.status, data: decryptResponse(r.data) };
+}
+
+async function encGet(pathname) {
+  const r = await get(pathname);
+  return { status: r.status, data: decryptResponse(r.data) };
+}
+
+async function action(body) {
+  return encPost('/api/action', body);
+}
+
+async function getState() {
+  const r = await encGet('/api/state');
+  if (r.status !== 200) throw new Error('GET /api/state -> ' + r.status);
+  return r.data.state;
+}
+
+function capByNumber(state, n) {
+  return state.captains.find((c) => c.number === n);
+}
+function reqById(state, id) {
+  return state.requests.find((r) => r.id === id);
+}
+
+// ---------------- (A) pure logic ----------------
+function logicTests() {
+  console.log('\n[logic] pure lib/logic.js tests');
+  check('normalizePhone +20 -> 0', logic.normalizePhone('+20 100 123-4567') === '01001234567');
+  check('normalizePhone 20 (12 digits) -> 0', logic.normalizePhone('201001234567') === '01001234567');
+  check('normalizePhone 01... unchanged', logic.normalizePhone('0100 123 4567') === '01001234567');
+  check('normalizePhone empty', logic.normalizePhone('') === '');
+
+  check('distanceKm same point = 0', logic.distanceKm(30, 31, 30, 31) === 0);
+  const d = logic.distanceKm(30.0, 31.0, 30.01, 31.01);
+  check('distanceKm ~1.47km for 0.01deg', d > 1.4 && d < 1.55, d);
+  check('hasLocation 0,0 false', logic.hasLocation(0, 0) === false);
+  check('hasLocation 0,31 true', logic.hasLocation(0, 31) === true);
+
+  check(
+    'nextCaptainNumber smallest free (gap)',
+    logic.nextCaptainNumber([{ number: 1 }, { number: 3 }, { number: 0 }]) === 2
+  );
+  check(
+    'nextCaptainNumber empty -> 1',
+    logic.nextCaptainNumber([]) === 1
+  );
+
+  // dedupe: approved record wins over a newer pending duplicate; ratings merge.
+  const dupes = logic.dedupeCaptains([
+    { id: 'old', number: 0, name: 'A', phone: '01001112222', status: 'pending', createdAt: 1000, ratingSum: 2, ratingCount: 1 },
+    { id: 'new', number: 5, name: 'A2', phone: '+20 100 111 2222', status: 'approved', createdAt: 2000, ratingSum: 3, ratingCount: 1 },
+  ]);
+  check('dedupe: one record per phone', dupes.length === 1, dupes.length);
+  check('dedupe: approved kept', dupes[0].id === 'new' && dupes[0].number === 5, dupes[0]);
+  check('dedupe: ratings merged', dupes[0].ratingSum === 5 && dupes[0].ratingCount === 2, dupes[0]);
+
+  // assignNext: nearest first when both have GPS; number order otherwise.
+  // v2.3: the test captains are on a live trial (trialEndsAt in the
+  // future) — a captain with no trial/subscription at all is "expired"
+  // and gets no offers (see the subscription checks below).
+  const now = Date.now();
+  const mkState = () => ({
+    captains: [
+      { number: 1, status: 'approved', available: true, suspended: false, lat: 30.5, lng: 31.5, trialEndsAt: now + logic.TRIAL_MS, subscribedUntil: 0 },
+      { number: 2, status: 'approved', available: true, suspended: false, lat: 30.01, lng: 31.01, trialEndsAt: now + logic.TRIAL_MS, subscribedUntil: 0 },
+      { number: 3, status: 'approved', available: true, suspended: false, lat: 0, lng: 0, trialEndsAt: now + logic.TRIAL_MS, subscribedUntil: 0 },
+    ],
+    requests: [],
+    complaints: [],
+    adminHash: ADMIN,
+    updatedAt: 0,
+  });
+  const r1 = logic.normalizeReq({ id: 'r1', pickupLat: 30.0, pickupLng: 31.0 });
+  let s = mkState();
+  logic.assignNext(s, r1, now);
+  check('assignNext: nearest captain first', r1.status === 'offered' && r1.assignedCaptain === 2, r1);
+  // No GPS on request -> number order.
+  const r2 = logic.normalizeReq({ id: 'r2', pickupLat: 0, pickupLng: 0 });
+  s = mkState();
+  logic.assignNext(s, r2, now);
+  check('assignNext: no GPS -> number order', r2.assignedCaptain === 1, r2);
+  // Busy captain skipped.
+  s = mkState();
+  s.requests.push(logic.normalizeReq({ id: 'other', status: 'offered', assignedCaptain: 2 }));
+  const r3 = logic.normalizeReq({ id: 'r3', pickupLat: 30.0, pickupLng: 31.0 });
+  logic.assignNext(s, r3, now);
+  check('assignNext: busy captain skipped', r3.assignedCaptain === 1, r3);
+  // Suspended / unavailable / pending skipped.
+  s = mkState();
+  s.captains[1].suspended = true;
+  s.captains[0].available = false;
+  const r4 = logic.normalizeReq({ id: 'r4', pickupLat: 30.0, pickupLng: 31.0 });
+  logic.assignNext(s, r4, now);
+  check('assignNext: only GPS-less #3 left', r4.assignedCaptain === 3, r4);
+  // Nobody eligible -> waiting + retryAt.
+  s = mkState();
+  s.captains.forEach((c) => (c.available = false));
+  const r5 = logic.normalizeReq({ id: 'r5', pickupLat: 30.0, pickupLng: 31.0 });
+  logic.assignNext(s, r5, now);
+  check(
+    'assignNext: none eligible -> waiting + retryAt',
+    r5.status === 'waiting' && r5.assignedCaptain === 0 && r5.retryAt === now + 15000,
+    r5
+  );
+  // tick: 30s timeout -> next captain; then queue exhausted -> waiting.
+  s = mkState();
+  const r6 = logic.normalizeReq({ id: 'r6', pickupLat: 30.0, pickupLng: 31.0 });
+  s.requests.push(r6); // tick() only processes requests in the state list
+  logic.assignNext(s, r6, now);
+  check('tick setup: offered to #2', r6.assignedCaptain === 2);
+  logic.tick(s, now + 31000);
+  check('tick: 30s timeout -> #1 (nearest remaining)', r6.status === 'offered' && r6.assignedCaptain === 1 && r6.rejectedBy === '2', r6);
+  logic.tick(s, now + 62000);
+  check('tick: 2nd timeout -> #3', r6.assignedCaptain === 3 && r6.rejectedBy === '2,1', r6);
+  logic.tick(s, now + 93000);
+  check('tick: queue exhausted -> waiting + retryAt', r6.status === 'waiting' && r6.retryAt === now + 93000 + 15000, r6);
+  logic.tick(s, now + 93000 + 15000);
+  check('tick: retry round clears rejectedBy, re-offers #2', r6.status === 'offered' && r6.assignedCaptain === 2 && r6.rejectedBy === '', r6);
+  // tick: cancelled never retries.
+  const r7 = logic.normalizeReq({ id: 'r7', status: 'cancelled', retryAt: now + 1 });
+  s.requests.push(r7);
+  logic.tick(s, now + 999999);
+  check('tick: cancelled stays cancelled', r7.status === 'cancelled', r7);
+
+  // ---- v2.3 pure logic: subscription ----
+  check('subscriptionStatus: subscribed while now <= subscribedUntil',
+    logic.subscriptionStatus({ trialEndsAt: now - 1000, subscribedUntil: now + 1000 }, now) === 'subscribed');
+  check('subscriptionStatus: trial while now <= trialEndsAt',
+    logic.subscriptionStatus({ trialEndsAt: now + 1000, subscribedUntil: 0 }, now) === 'trial');
+  check('subscriptionStatus: expired when both are past',
+    logic.subscriptionStatus({ trialEndsAt: now - 1000, subscribedUntil: now - 1000 }, now) === 'expired');
+  check('subscriptionStatus: no trial/subscription (0/0) is expired',
+    logic.subscriptionStatus({ trialEndsAt: 0, subscribedUntil: 0 }, now) === 'expired');
+  check('subscriptionStatus: subscription beats an expired trial',
+    logic.subscriptionStatus({ trialEndsAt: now - 1000, subscribedUntil: now + 86400000 }, now) === 'subscribed');
+  check('trialDaysLeft: 7 days from approval',
+    logic.trialDaysLeft({ trialEndsAt: now + 7 * 24 * 3600 * 1000 }, now) === 7);
+  check('trialDaysLeft: part-day counts as a day',
+    logic.trialDaysLeft({ trialEndsAt: now + 1000 }, now) === 1);
+  check('trialDaysLeft: 0 once the trial ended',
+    logic.trialDaysLeft({ trialEndsAt: now - 1000 }, now) === 0);
+  // tick migration (v2.3 cutover): an approved captain with both fields
+  // 0 gets his 7-day trial started NOW, once — and it sticks.
+  s = mkState();
+  s.captains[0].trialEndsAt = 0;
+  s.captains[0].subscribedUntil = 0;
+  logic.tick(s, now);
+  check('tick: pre-v2.3 approved captain gets trial starting at cutover',
+    s.captains[0].trialEndsAt === now + logic.TRIAL_MS, s.captains[0]);
+  logic.tick(s, now + 1000);
+  check('tick: migration is one-time (trial NOT extended again)',
+    s.captains[0].trialEndsAt === now + logic.TRIAL_MS, s.captains[0]);
+  check('tick: migrated captain reads trial, not expired',
+    logic.subscriptionStatus(s.captains[0], now) === 'trial');
+  // assignNext skips an expired captain even when he is nearest.
+  s = mkState();
+  s.captains[1].trialEndsAt = now - 1000; // #2 (nearest) expired
+  const r8 = logic.normalizeReq({ id: 'r8', pickupLat: 30.0, pickupLng: 31.0 });
+  logic.assignNext(s, r8, now);
+  check('assignNext: expired captain skipped', r8.assignedCaptain === 1, r8);
+  // ...but a subscribed captain past his trial still gets offers.
+  s = mkState();
+  s.captains[1].trialEndsAt = now - 1000;
+  s.captains[1].subscribedUntil = now + 30 * 24 * 3600 * 1000;
+  const r9 = logic.normalizeReq({ id: 'r9', pickupLat: 30.0, pickupLng: 31.0 });
+  logic.assignNext(s, r9, now);
+  check('assignNext: subscribed captain (trial over) still offered', r9.assignedCaptain === 2, r9);
+
+  // ---- v2.3 pure logic: zones ----
+  const empty = logic.emptyState();
+  check('emptyState: default zones (exact spellings, no Borg El Arab line)',
+    JSON.stringify(empty.zones) === JSON.stringify([
+      { name: 'الداون تاون', price: 15 },
+      { name: 'مول الاحمدي', price: 20 },
+      { name: 'الصنفره', price: 30 },
+      { name: 'مساكن الاماراتيه', price: 50 },
+      { name: 'مساكن الجيش', price: 60 },
+    ]), empty.zones);
+  check('emptyState: subscriptionPrice defaults to 0', empty.subscriptionPrice === 0);
+  check('normalizeState: old state without zones gets the defaults',
+    logic.normalizeState({ captains: [], requests: [], complaints: [] }).zones.length === 5);
+  check('normalizeState: explicit empty zones stay empty',
+    logic.normalizeState({ captains: [], requests: [], complaints: [], zones: [] }).zones.length === 0);
+  check('normalizeZoneName: hamza/teh-marbuta-insensitive',
+    logic.normalizeZoneName('الصنفرة') === logic.normalizeZoneName('الصنفره') &&
+    logic.normalizeZoneName('مول الأحمدي') === logic.normalizeZoneName('مول الاحمدي'));
+  check('normalizeZoneName: strips diacritics + collapses spaces',
+    logic.normalizeZoneName('  الداون   تاون ') === 'الداون تاون');
+
+  // ---- v2.3 pure logic: arrival + captain/request defaults ----
+  check('normalizeReq: arrivedAt defaults to 0', logic.normalizeReq({ id: 'x' }).arrivedAt === 0);
+  check('normalizeCaptain: trialEndsAt/subscribedUntil default to 0',
+    logic.normalizeCaptain({ id: 'x' }).trialEndsAt === 0 &&
+    logic.normalizeCaptain({ id: 'x' }).subscribedUntil === 0);
+}
+
+// ---------------- (B) live HTTP ----------------
+async function httpTests() {
+  console.log('\n[http] live tests against test/serve.cjs on :' + PORT);
+
+  // health
+  let r = await get('/api/health');
+  check('health ok + mode memory', r.status === 200 && r.data.ok === true && r.data.mode === 'memory', r.data);
+  r = await encGet('/api/state');
+  check('state starts empty', r.status === 200 && r.data.state.captains.length === 0 && r.data.state.requests.length === 0, r.data);
+  check('state starts with the 5 default zones + subscriptionPrice 0',
+    r.data.state.zones.length === 5 &&
+    r.data.state.zones[0].name === 'الداون تاون' && r.data.state.zones[0].price === 15 &&
+    r.data.state.zones[4].name === 'مساكن الجيش' && r.data.state.zones[4].price === 60 &&
+    !r.data.state.zones.some((z) => z.name.includes('برج العرب')) &&
+    r.data.state.subscriptionPrice === 0, r.data.state);
+  r = await post('/api/state', {});
+  check('POST /api/state -> 405', r.status === 405, r.status);
+  r = await post('/api/action', { action: 'nope' });
+  check('plain (unenveloped) POST /api/action -> 400 bad_envelope', r.status === 400 && r.data.error === 'bad_envelope', r.data);
+  r = await post('/api/action', crypto.encryptEnvelope(JSON.stringify({ action: 'nope' })));
+  check('unknown action -> 400 (enveloped)', r.status === 400 && decryptResponse(r.data).error === 'unknown_action', r.data);
+
+  // --- register + dedupe by phone ---
+  r = await action({ action: 'register', captain: { id: 'cap-a', name: 'Ahmed', phone: '+20 100 111 2222' } });
+  check('register Ahmed', r.status === 200 && r.data.ok === true && r.data.id === 'cap-a', r.data);
+  const idA = r.data.id;
+  r = await action({ action: 'register', captain: { id: 'cap-a2', name: 'Ahmed2', phone: '0100 111-2222' } });
+  let st = await getState();
+  check('register same phone twice = one record', st.captains.length === 1, st.captains.length);
+  check('dedupe kept the newest pending id', r.data.id === 'cap-a2', r.data.id);
+  const keptAId = r.data.id;
+
+  // --- v2.1 rules acceptance: kept by normalizeCaptain, visible in state ---
+  r = await action({ action: 'register', captain: { id: 'cap-rules', name: 'Ruled', phone: '01005556666', acceptedRules: true, rulesAcceptedAt: 1795000000000 } });
+  check('register with rules acceptance -> 200', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  const ruled = st.captains.find((c) => c.id === 'cap-rules');
+  check('rules acceptance survives the server round-trip',
+    ruled && ruled.acceptedRules === true && ruled.rulesAcceptedAt === 1795000000000, ruled);
+  // Re-register the same phone WITHOUT acceptance: the merged record
+  // must keep the acceptance (dedupe merge, like the client Store).
+  r = await action({ action: 'register', captain: { id: 'cap-rules2', name: 'Ruled2', phone: '01005556666' } });
+  st = await getState();
+  const ruledMerged = st.captains.filter((c) => c.phone === '01005556666');
+  check('re-register same phone = still one record', ruledMerged.length === 1, ruledMerged.length);
+  check('merged record keeps rules acceptance',
+    ruledMerged[0] && ruledMerged[0].acceptedRules === true
+      && ruledMerged[0].rulesAcceptedAt === 1795000000000, ruledMerged[0]);
+  // A captain registered without the fields defaults to not accepted.
+  const ahmed = st.captains.find((c) => c.id === keptAId);
+  check('old record without the fields defaults to acceptedRules=false',
+    ahmed && ahmed.acceptedRules === false && ahmed.rulesAcceptedAt === 0, ahmed);
+
+  // --- approve: smallest free number ---
+  r = await action({ action: 'approve', captainId: keptAId, adminHash: WRONG_HASH });
+  check('approve wrong hash -> 401', r.status === 401, r.status);
+  r = await action({ action: 'approve', captainId: keptAId, adminHash: ADMIN });
+  check('approve Ahmed -> number 1', r.status === 200 && r.data.number === 1, r.data);
+  check('approve starts the 7-day trial (trialEndsAt ≈ now + 7d)',
+    typeof r.data.trialEndsAt === 'number' &&
+    r.data.trialEndsAt > Date.now() + 6 * 24 * 3600 * 1000 &&
+    r.data.trialEndsAt <= Date.now() + 7 * 24 * 3600 * 1000 + 60000, r.data);
+  st = await getState();
+  check('approved captain in state carries trialEndsAt + subscribedUntil 0',
+    capByNumber(st, 1).trialEndsAt > 0 && capByNumber(st, 1).subscribedUntil === 0, capByNumber(st, 1));
+  r = await action({ action: 'approve', captainId: keptAId, adminHash: ADMIN });
+  check('approve already-approved -> 400 not_pending', r.status === 400 && r.data.error === 'not_pending', r.data);
+  // Re-registering the same phone after approval returns the approved record, no new number.
+  r = await action({ action: 'register', captain: { id: 'cap-a3', name: 'Ahmed3', phone: '01001112222' } });
+  check('re-register approved phone returns same record', r.data.id === keptAId, r.data.id);
+  st = await getState();
+  // (cap-rules from the v2.1 section above is also registered, so the
+  // total is 2 — check Ahmed's phone specifically, not the total.)
+  check('still one record for Ahmed, still #1',
+    st.captains.filter((c) => logic.normalizePhone(c.phone) === '01001112222').length === 1
+      && capByNumber(st, 1).id === keptAId, st.captains);
+
+  // --- two more captains ---
+  await action({ action: 'register', captain: { id: 'cap-b', name: 'Mohamed', phone: '01002223333' } });
+  await action({ action: 'register', captain: { id: 'cap-c', name: 'Karim', phone: '01003334444' } });
+  r = await action({ action: 'approve', captainId: 'cap-b', adminHash: ADMIN });
+  check('approve Mohamed -> number 2', r.data.number === 2, r.data);
+  r = await action({ action: 'approve', captainId: 'cap-c', adminHash: ADMIN });
+  check('approve Karim -> number 3', r.data.number === 3, r.data);
+
+  // Locations: pickup (30.0, 31.0); #2 nearest, #1 far, #3 no GPS.
+  await action({ action: 'setLocation', number: 1, lat: 30.5, lng: 31.5 });
+  await action({ action: 'setLocation', number: 2, lat: 30.01, lng: 31.01 });
+  r = await action({ action: 'setLocation', number: 99, lat: 1, lng: 1 });
+  check('setLocation unknown number -> 404', r.status === 404, r.status);
+
+  // --- create -> offered to nearest ---
+  const req1 = {
+    id: 'req-1', customerName: 'Ayman', customerPhone: '01009998888',
+    pickup: 'موقعي الحالي', pickupLat: 30.0, pickupLng: 31.0,
+    destination: 'الجامعة', price: 60, payment: 'cash', status: 'waiting',
+    createdAt: Date.now(),
+  };
+  r = await action({ action: 'create', req: req1 });
+  check('create -> offered to nearest (#2)', r.status === 200 && r.data.req.status === 'offered' && r.data.req.assignedCaptain === 2, r.data.req);
+  r = await action({ action: 'create', req: req1 });
+  st = await getState();
+  check('create idempotent: same id twice = 1 request', st.requests.filter((x) => x.id === 'req-1').length === 1, st.requests.length);
+
+  // --- 30s timeout -> next captain (via save + lazy tick on GET /api/state) ---
+  st = await getState();
+  let cur = reqById(st, 'req-1');
+  await action({ action: 'save', req: { ...cur, assignedAt: Date.now() - 31000 } });
+  st = await getState(); // lazy tick
+  cur = reqById(st, 'req-1');
+  check('30s timeout -> offered to #1, rejectedBy=2', cur.status === 'offered' && cur.assignedCaptain === 1 && cur.rejectedBy === '2', cur);
+  await action({ action: 'save', req: { ...cur, assignedAt: Date.now() - 31000 } });
+  st = await getState();
+  cur = reqById(st, 'req-1');
+  check('2nd timeout -> offered to #3 (no GPS, number order)', cur.status === 'offered' && cur.assignedCaptain === 3 && cur.rejectedBy === '2,1', cur);
+  await action({ action: 'save', req: { ...cur, assignedAt: Date.now() - 31000 } });
+  st = await getState();
+  cur = reqById(st, 'req-1');
+  check('queue exhausted -> waiting + retryAt', cur.status === 'waiting' && cur.assignedCaptain === 0 && cur.retryAt > Date.now(), cur);
+
+  // --- retry round ---
+  await action({ action: 'save', req: { ...cur, retryAt: Date.now() - 1000 } });
+  st = await getState();
+  cur = reqById(st, 'req-1');
+  check('retry round re-offers nearest (#2), rejectedBy cleared', cur.status === 'offered' && cur.assignedCaptain === 2 && cur.rejectedBy === '', cur);
+
+  // --- assignNext action (manual re-offer) ---
+  r = await action({ action: 'assignNext', id: 'req-1' });
+  check('assignNext action re-offers', r.status === 200 && r.data.req.status === 'offered', r.data);
+
+  // --- cancel never retries ---
+  r = await action({ action: 'cancel', requestId: 'req-1', by: 'customer', reason: 'changed my mind' });
+  check('cancel ok', r.status === 200 && r.data.ok === true && r.data.req.status === 'cancelled' && r.data.req.assignedCaptain === 0 && r.data.req.retryAt === 0, r.data.req);
+  st = await getState();
+  cur = reqById(st, 'req-1');
+  await action({ action: 'save', req: { ...cur, retryAt: Date.now() - 1000 } });
+  st = await getState();
+  cur = reqById(st, 'req-1');
+  check('cancelled request never retries', cur.status === 'cancelled', cur);
+  r = await action({ action: 'cancel', requestId: 'req-1', by: 'customer', reason: 'again' });
+  check('cancel a cancelled request -> ok:false not_cancellable', r.data.ok === false && r.data.reason === 'not_cancellable', r.data);
+  r = await action({ action: 'assignNext', id: 'req-1' });
+  check('assignNext on cancelled -> 400', r.status === 400, r.status);
+
+  // --- rate once ---
+  const req2 = {
+    id: 'req-2', customerName: 'Sara', customerPhone: '01005556666',
+    pickup: 'بيتي', pickupLat: 30.0, pickupLng: 31.0,
+    destination: 'السوق', price: 40, payment: 'transfer', status: 'waiting', createdAt: Date.now(),
+  };
+  r = await action({ action: 'create', req: req2 });
+  check('create req-2 offered', r.data.req.status === 'offered', r.data.req);
+  const offered2 = r.data.req.assignedCaptain;
+  r = await action({ action: 'rate', requestId: 'req-2', stars: 5, comment: 'great' });
+  check('rate before done -> ok:false not_done', r.data.ok === false && r.data.reason === 'not_done', r.data);
+  st = await getState();
+  cur = reqById(st, 'req-2');
+  await action({ action: 'save', req: { ...cur, status: 'accepted' } });
+  await action({ action: 'save', req: { ...cur, status: 'done' } });
+  r = await action({ action: 'rate', requestId: 'req-2', stars: 5, comment: 'great trip' });
+  check('rate done trip ok', r.status === 200 && r.data.ok === true && r.data.req.rating === 5, r.data);
+  st = await getState();
+  const ratedCap = capByNumber(st, offered2);
+  check('captain ratingSum/ratingCount updated', ratedCap.ratingSum === 5 && ratedCap.ratingCount === 1, ratedCap);
+  r = await action({ action: 'rate', requestId: 'req-2', stars: 4, comment: 'again' });
+  check('rate twice -> ok:false already_rated', r.data.ok === false && r.data.reason === 'already_rated', r.data);
+  r = await action({ action: 'rate', requestId: 'req-2', stars: 9 });
+  check('rate invalid stars -> ok:false invalid_stars', r.data.ok === false && r.data.reason === 'invalid_stars', r.data);
+
+  // --- delete frees the number; approve grants smallest free ---
+  r = await action({ action: 'delete', captainId: 'cap-c', adminHash: WRONG_HASH });
+  check('delete wrong hash -> 401', r.status === 401, r.status);
+  r = await action({ action: 'delete', captainId: 'cap-c', adminHash: ADMIN });
+  check('delete #3 ok', r.status === 200 && r.data.ok === true, r.data);
+  await action({ action: 'register', captain: { id: 'cap-d', name: 'Omar', phone: '01004445555' } });
+  r = await action({ action: 'approve', captainId: 'cap-d', adminHash: ADMIN });
+  check('approve after delete reuses smallest free number (3)', r.data.number === 3, r.data);
+
+  // --- suspend blocks offers ---
+  // Make #1 the nearest, then suspend him: the next request must NOT go to #1.
+  await action({ action: 'setLocation', number: 1, lat: 30.001, lng: 31.001 });
+  await action({ action: 'setLocation', number: 2, lat: 30.5, lng: 31.5 });
+  r = await action({ action: 'suspend', number: 1, suspended: true, adminHash: ADMIN });
+  check('suspend #1 ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  check('suspended captain available=false', capByNumber(st, 1).available === false && capByNumber(st, 1).suspended === true, capByNumber(st, 1));
+  r = await action({ action: 'setAvailable', number: 1, available: true });
+  check('suspended captain cannot re-enable himself', r.data.ok === true && r.data.available === false, r.data);
+  const req3 = {
+    id: 'req-3', customerName: 'Ali', customerPhone: '01007778888',
+    pickup: 'موقعي', pickupLat: 30.0, pickupLng: 31.0,
+    destination: 'المحطة', price: 50, payment: 'cash', status: 'waiting', createdAt: Date.now(),
+  };
+  r = await action({ action: 'create', req: req3 });
+  check('suspended captain gets no offer', r.data.req.status === 'offered' && r.data.req.assignedCaptain !== 1, r.data.req);
+  r = await action({ action: 'suspend', number: 1, suspended: false, adminHash: ADMIN });
+  check('unsuspend #1 ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'setAvailable', number: 1, available: true });
+  check('unsuspended captain can go available again', r.data.available === true, r.data);
+  // Clean up: cancel req-3 so it stops occupying its captain.
+  await action({ action: 'cancel', requestId: 'req-3', by: 'customer', reason: 'test cleanup' });
+
+  // --- reject flow ---
+  await action({ action: 'register', captain: { id: 'cap-e', name: 'Bad', phone: '01006667777' } });
+  r = await action({ action: 'reject', captainId: 'cap-e', reason: 'bad id photo', adminHash: ADMIN });
+  check('reject pending captain ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  const rej = st.captains.find((c) => c.id === 'cap-e');
+  check('rejected captain recorded', rej && rej.status === 'rejected' && rej.rejectReason === 'bad id photo', rej);
+
+  // --- complaints ---
+  const comp = {
+    id: 'comp-1', captainNumber: 2, captainName: 'Mohamed', customerName: 'Sara',
+    customerPhone: '01005556666', requestId: 'req-2', destination: 'السوق',
+    price: 40, payment: 'transfer', reason: 'late', details: 'very late', createdAt: Date.now(), status: 'new',
+  };
+  r = await action({ action: 'complaint', complaint: comp });
+  check('complaint append ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'complaint', complaint: comp });
+  st = await getState();
+  check('complaint dedupe by id', st.complaints.filter((c) => c.id === 'comp-1').length === 1, st.complaints.length);
+  r = await action({ action: 'complaintStatus', id: 'comp-1', status: 'warned', adminHash: WRONG_HASH });
+  check('complaintStatus wrong hash -> 401', r.status === 401, r.status);
+  r = await action({ action: 'complaintStatus', id: 'comp-1', status: 'warned', adminHash: ADMIN });
+  check('complaintStatus warned ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  check('complaint status updated', st.complaints.find((c) => c.id === 'comp-1').status === 'warned', st.complaints);
+  r = await action({ action: 'complaintStatus', id: 'comp-1', status: 'bogus', adminHash: ADMIN });
+  check('complaintStatus invalid status -> 400', r.status === 400, r.status);
+
+  // --- checkAdmin / changeAdmin gating (changeAdmin tested last: it changes the hash) ---
+  r = await action({ action: 'checkAdmin', hash: ADMIN });
+  check('checkAdmin correct -> ok:true', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'checkAdmin', hash: WRONG_HASH });
+  check('checkAdmin wrong -> ok:false', r.status === 200 && r.data.ok === false, r.data);
+  r = await action({ action: 'changeAdmin', oldHash: WRONG_HASH, newHash: 'a'.repeat(64) });
+  check('changeAdmin wrong old -> 401', r.status === 401, r.status);
+  r = await action({ action: 'changeAdmin', oldHash: ADMIN, newHash: 'bad' });
+  check('changeAdmin bad newHash -> 400', r.status === 400, r.status);
+
+  // --- idphoto round-trip + oversize/invalid rejects ---
+  // idPhotoUri must be "" in /api/state responses.
+  st = await getState();
+  check('state strips idPhotoUri to ""', st.captains.every((c) => c.idPhotoUri === ''), st.captains);
+  const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x03]).toString('base64');
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: tinyJpeg });
+  check('idphoto upload ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
+  check('idphoto GET with admin hash returns data', r.status === 200 && r.data.ok === true && r.data.data === tinyJpeg, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + WRONG_HASH);
+  check('idphoto GET wrong hash -> 401', r.status === 401, r.status);
+  r = await encGet('/api/idphoto?id=' + keptAId);
+  check('idphoto GET missing hash -> 401', r.status === 401, r.status);
+  r = await encGet('/api/idphoto?id=cap-unknown&adminHash=' + ADMIN);
+  check('idphoto GET unknown captain -> 404', r.status === 404, r.status);
+  const bigBuf = Buffer.alloc(260 * 1024, 0);
+  bigBuf[0] = 0xff; bigBuf[1] = 0xd8; bigBuf[2] = 0xff;
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: bigBuf.toString('base64') });
+  check('idphoto oversize (>250KB) -> 400', r.status === 400 && r.data.error === 'photo_too_large', r.data);
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: pngB64 });
+  check('idphoto non-JPEG -> 400 invalid_photo', r.status === 400 && r.data.error === 'invalid_photo', r.data);
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: '!!!not-base64!!!' });
+  check('idphoto garbage base64 -> 400', r.status === 400, r.status);
+  // Photo still intact after the rejected uploads.
+  r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
+  check('idphoto intact after rejected uploads', r.status === 200 && r.data.data === tinyJpeg, r.status);
+
+  // --- payment validation ---
+  r = await action({ action: 'create', req: { id: 'req-bad-pay', customerName: 'X', pickup: 'a', destination: 'b', price: 10, payment: 'visa', status: 'waiting', createdAt: Date.now() } });
+  check('payment visa rejected -> 400 invalid_payment', r.status === 400 && r.data.error === 'invalid_payment', r.data);
+  r = await encGet('/api/idphoto');
+  check('GET /api/idphoto no params -> 401 (hash required)', r.status === 401, r.status);
+}
+
+// ---------------- run ----------------
+async function main() {
+  logicTests();
+
+  const serverProc = spawn(process.execPath, [path.join(__dirname, 'serve.cjs'), String(PORT)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverOut = '';
+  serverProc.stdout.on('data', (d) => (serverOut += d));
+  serverProc.stderr.on('data', (d) => (serverOut += d));
+
+  // Wait for the harness to answer.
+  let up = false;
+  for (let i = 0; i < 50; i++) {
+    try {
+      const res = await fetch(BASE + '/api/health');
+      if (res.ok) {
+        up = true;
+        break;
+      }
+    } catch {
+      // not up yet
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  if (!up) {
+    console.log('FATAL: local HTTP harness did not start:\n' + serverOut);
+    serverProc.kill();
+    process.exit(1);
+  }
+
+  try {
+    await httpTests();
+  } catch (e) {
+    failed++;
+    failures.push('httpTests threw: ' + e.message);
+    console.log('  FAIL httpTests threw: ' + (e && e.stack ? e.stack : e));
+  } finally {
+    serverProc.kill();
+  }
+
+  console.log('\n========================================');
+  console.log(`RESULT: ${passed} passed, ${failed} failed`);
+  if (failures.length) console.log('Failures:\n- ' + failures.join('\n- '));
+  process.exit(failed === 0 ? 0 : 1);
+}
+
+main();

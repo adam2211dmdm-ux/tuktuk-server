@@ -105,7 +105,12 @@ global.fetch = (url, opts) => {
 // Env vars are read once at module load, so set them before requiring.
 process.env.UPSTASH_REDIS_REST_URL = 'https://fake-123.upstash.io';
 process.env.UPSTASH_REDIS_REST_TOKEN = 'fake-token';
+// v2.3: the endpoints are enveloped — set a TEST-ONLY key (0x66…/0x77…,
+// NOT the real TUKTUK_ENC_KEY) so this file can encrypt/decrypt.
+process.env.TUKTUK_ENC_KEY = '66'.repeat(32);
+process.env.TUKTUK_ENC_IV = '77'.repeat(16);
 
+const crypto = require('../lib/crypto');
 const { redis } = require('../lib/redis');
 const stateHandler = require('../api/state');
 const actionHandler = require('../api/action');
@@ -150,7 +155,21 @@ async function callHandler(handler, method, body) {
   } catch {
     data = null;
   }
+  // v2.3: /api/state and /api/action answer with envelopes — decrypt
+  // them back to the inner JSON (plain error bodies pass through).
+  if (data && typeof data === 'object' && typeof data.data === 'string') {
+    try {
+      data = JSON.parse(crypto.decryptEnvelope(data));
+    } catch {
+      // leave the raw envelope in place; the check will fail loudly
+    }
+  }
   return { status: res.statusCode, data };
+}
+
+// POST /api/action with an enveloped body (v2.3).
+async function callAction(body) {
+  return callHandler(actionHandler, 'POST', crypto.encryptEnvelope(JSON.stringify(body)));
 }
 
 async function main() {
@@ -174,7 +193,7 @@ async function main() {
     r.status === 200 && r.data.ok === true && r.data.mode === 'upstash' && r.data.redis === 'ok',
     r.data
   );
-  r = await callHandler(actionHandler, 'POST', {
+  r = await callAction({
     action: 'register',
     captain: { id: 'cap-1', name: 'Test', phone: '01000000001' },
   });
