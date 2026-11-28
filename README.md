@@ -73,7 +73,7 @@ instead (the client shows a message, it is not an error).
 
 | Endpoint | Method | Request | Response |
 |---|---|---|---|
-| `/api/health` | GET | — | `200 { "ok": true, "mode": "upstash" \| "memory", "time": <ms> }` |
+| `/api/health` | GET | — | `200 { "ok": true, "mode": "upstash", "redis": "ok", "time": <ms> }` when Redis answers the PING; `200 { "ok": false, "mode": "upstash_error", "redis": "error", "redisError": "<code>", "time": <ms> }` when the env vars are set but Redis is unreachable (see "Diagnosing a 500" below); `200 { "ok": true, "mode": "memory", ... }` with no Upstash env vars. Health **actually PINGs Redis** — the old version reported `mode:"upstash"` from env vars alone, which hid a dead token/URL while every real endpoint 500'd (incident 2026-11-28). |
 | `/api/state` | GET | — | `200 { "ok": true, "state": {...}, "serverTime": <ms> }` — runs `tick()` first (lazy tick). In this response every captain's `idPhotoUri` is `""` (photos are fetched separately). |
 | `/api/action` | POST | `{ "action": "...", ... }` (see below) | `200 { "ok": true, ... }` per action |
 | `/api/idphoto` | POST | `{ "captainId": "...", "data": "<base64 JPEG>" }` | `200 { "ok": true }` — `400` if too big / not a JPEG |
@@ -258,8 +258,35 @@ Replace `BASE` with your real URL:
 ```bash
 BASE=https://tuktuk-server.vercel.app
 
-# 1. health (expect ok:true, mode:"upstash" — NOT "memory")
+# 1. health (expect ok:true, mode:"upstash" — NOT "memory" and NOT "upstash_error")
 curl -s $BASE/api/health
+
+## Diagnosing a 500 on /api/state (or /api/action)
+
+If every Redis endpoint returns `{"error":"server_error"}` while
+`/api/health` says `mode:"upstash"`, read `/api/health` carefully —
+after the 2026-11-28 fix it reports the real Redis status:
+
+| `/api/health` says | Meaning | Fix |
+|---|---|---|
+| `mode:"upstash"`, `redis:"ok"` | Redis reachable — the 500 is something else; check the Vercel function logs | Look at the logged error, not the env vars |
+| `mode:"upstash_error"`, `redisError:"unauthorized"` | The REST token is wrong, revoked, or belongs to another database | In the Upstash console, open the database → copy **Token** → Vercel project → Settings → Environment Variables → set `UPSTASH_REDIS_REST_TOKEN` → Redeploy |
+| `mode:"upstash_error"`, `redisError:"unreachable"` | The REST URL is wrong (e.g. the `rediss://` connection URL was pasted instead of the HTTPS REST URL) | In the Upstash console, copy the **HTTPS REST URL** → set `UPSTASH_REDIS_REST_URL` in Vercel → Redeploy |
+| `mode:"upstash_error"`, `redisError:"http_404_non_json"` | The URL points at something that is not the Upstash REST API | Same fix as `unreachable` — check the URL |
+| `mode:"upstash_error"`, `redisError:"timeout"` | Upstash does not answer within 4s | Check the database status/region in the Upstash console |
+| `mode:"memory"` | No Upstash env vars at all in this deployment | Link the database to the project (Step 3) → Redeploy |
+
+An empty Redis database is **not** a cause of a 500: a missing
+`tuktuk:v1:state` key returns an empty state (`captains: []`, …) with
+HTTP 200 — verified by the Upstash-path tests (`npm test`).
+
+## Redeploying after a code change
+
+Push the changed files to the `tuktuk-server` repo (`main` branch) —
+Vercel auto-deploys on push. Or, in the Vercel dashboard:
+Deployments → ⋯ on the latest deployment → Redeploy. After either,
+re-run the smoke test above and confirm `/api/health` says
+`mode:"upstash"` before testing the app.
 
 # 2. empty state (expect ok:true, empty captains/requests/complaints)
 curl -s $BASE/api/state
