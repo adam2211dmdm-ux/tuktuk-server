@@ -352,3 +352,4 @@ curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
 - **No Android client test** — the client is built by a sibling agent
   against this same frozen spec; the two sides meet at the API
   contract above.
+
