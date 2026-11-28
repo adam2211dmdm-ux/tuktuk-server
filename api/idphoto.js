@@ -1,18 +1,29 @@
 // api/idphoto.js — captain ID photos, stored separately from the state.
 //
-// POST /api/idphoto {captainId, data} — data = base64 JPEG, decoded
-// size <= 250KB (the client downscales to 800px q60 first). Stored in
-// Redis as tuktuk:v1:photo:<captainId>, TTL 30 days. -> {ok:true}
+// POST /api/idphoto (ENVELOPED {captainId, data}) — data = base64 JPEG,
+// decoded size <= 250KB (the client downscales to 800px q60 first).
+// Stored in Redis as tuktuk:v1:photo:<captainId>, TTL 30 days.
+// -> ENVELOPED {ok:true}
 //   400 {error:"photo_too_large"} / {error:"invalid_photo"}
-// GET /api/idphoto?id=<captainId>&adminHash=<hex> -> {ok:true, data}
+// GET /api/idphoto?id=<captainId>&adminHash=<hex> -> ENVELOPED {ok:true, data}
 //   adminHash is REQUIRED and must match state.adminHash, else 401.
 //   404 {error:"not_found"} when no photo is stored for that captain.
 //   The data is returned as base64 (same form the client uploaded).
+//
+// v2.3: request AND response are ENVELOPES {"data","sig"} (see
+// lib/crypto.js). The GET query params (id + adminHash) stay plain —
+// only the body is enveloped. Envelope failures are PLAIN:
+//   * env vars missing -> 503 {"ok":false,"error":"encryption_not_configured"}
+//   * POST body not an envelope / plaintext not JSON -> 400 {"error":"bad_envelope"}
+//   * HMAC mismatch -> 401 {"error":"bad_signature"}
+// Business results (including 401 unauthorized / 404 not_found) are
+// ENVELOPED with the HTTP status preserved; 405 / 500 stay plain.
 
 const { redis } = require('../lib/redis');
 const logic = require('../lib/logic');
+const crypto = require('../lib/crypto');
 const { loadState } = require('../lib/state');
-const { json, readBody } = require('../lib/util');
+const { json, sendEnvelope, readEnvelopeBody } = require('../lib/util');
 
 function decodePhoto(data) {
   if (typeof data !== 'string' || !data) return { error: 'invalid_photo' };
@@ -33,47 +44,71 @@ function decodePhoto(data) {
   return { buf };
 }
 
+// Maps an envelope-decrypt throw to its plain HTTP error response.
+function envelopeError(res, e) {
+  if (e && e.message === 'bad_signature') return json(res, 401, { error: 'bad_signature' });
+  if (e && e.message === 'encryption_not_configured') {
+    return json(res, 503, { ok: false, error: 'encryption_not_configured' });
+  }
+  return json(res, 400, { error: 'bad_envelope' });
+}
+
 module.exports = async (req, res) => {
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    return json(res, 405, { error: 'method_not_allowed' });
+  }
+  if (!crypto.isConfigured()) {
+    return json(res, 503, { ok: false, error: 'encryption_not_configured' });
+  }
+
   if (req.method === 'POST') {
-    const body = readBody(req);
+    let plaintext;
+    try {
+      plaintext = readEnvelopeBody(req);
+    } catch (e) {
+      return envelopeError(res, e);
+    }
+    let body;
+    try {
+      body = JSON.parse(plaintext);
+    } catch {
+      return json(res, 400, { error: 'bad_envelope' });
+    }
     const captainId = typeof body.captainId === 'string' ? body.captainId : '';
-    if (!captainId) return json(res, 400, { error: 'invalid_captain_id' });
+    if (!captainId) return sendEnvelope(res, 400, { error: 'invalid_captain_id' });
     const decoded = decodePhoto(body.data);
-    if (decoded.error) return json(res, 400, { error: decoded.error });
+    if (decoded.error) return sendEnvelope(res, 400, { error: decoded.error });
     try {
       await redis.set(
         logic.PHOTO_KEY_PREFIX + captainId,
         decoded.buf.toString('base64'),
         { ex: logic.PHOTO_TTL_SEC }
       );
-      return json(res, 200, { ok: true });
+      return sendEnvelope(res, 200, { ok: true });
     } catch (e) {
       console.error('[tuktuk-server] /api/idphoto POST error:', e);
       return json(res, 500, { error: 'server_error' });
     }
   }
 
-  if (req.method === 'GET') {
-    const q = req.query || {};
-    const captainId = typeof q.id === 'string' ? q.id : '';
-    const adminHash = typeof q.adminHash === 'string' ? q.adminHash : '';
-    try {
-      const state = await loadState();
-      if (
-        !adminHash ||
-        adminHash.trim().toLowerCase() !== state.adminHash.toLowerCase()
-      ) {
-        return json(res, 401, { error: 'unauthorized' });
-      }
-      if (!captainId) return json(res, 400, { error: 'invalid_captain_id' });
-      const data = await redis.get(logic.PHOTO_KEY_PREFIX + captainId);
-      if (!data) return json(res, 404, { error: 'not_found' });
-      return json(res, 200, { ok: true, data });
-    } catch (e) {
-      console.error('[tuktuk-server] /api/idphoto GET error:', e);
-      return json(res, 500, { error: 'server_error' });
+  // GET — query params stay plain (id + adminHash), body is enveloped.
+  const q = req.query || {};
+  const captainId = typeof q.id === 'string' ? q.id : '';
+  const adminHash = typeof q.adminHash === 'string' ? q.adminHash : '';
+  try {
+    const state = await loadState();
+    if (
+      !adminHash ||
+      adminHash.trim().toLowerCase() !== state.adminHash.toLowerCase()
+    ) {
+      return sendEnvelope(res, 401, { error: 'unauthorized' });
     }
+    if (!captainId) return sendEnvelope(res, 400, { error: 'invalid_captain_id' });
+    const data = await redis.get(logic.PHOTO_KEY_PREFIX + captainId);
+    if (!data) return sendEnvelope(res, 404, { error: 'not_found' });
+    return sendEnvelope(res, 200, { ok: true, data });
+  } catch (e) {
+    console.error('[tuktuk-server] /api/idphoto GET error:', e);
+    return json(res, 500, { error: 'server_error' });
   }
-
-  return json(res, 405, { error: 'method_not_allowed' });
 };

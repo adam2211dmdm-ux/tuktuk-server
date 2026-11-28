@@ -1,6 +1,18 @@
-// api/action.js — POST /api/action {action, ...} -> {ok:true, ...}
+// api/action.js — POST /api/action (ENVELOPED) -> ENVELOPED {ok:true, ...}
 // Every action runs tick() first, inside the same write lock as the
 // action itself, so the queue is always up to date when it mutates.
+//
+// v2.3: BOTH the request body and the response are ENVELOPES
+// {"data","sig"} (see lib/crypto.js) — a v2.2.1 client sending plain
+// JSON gets 400 bad_envelope (clean cutover, no backwards compat).
+// Envelope failures are PLAIN (unenveloped) so the client can read
+// them without decrypting:
+//   * env vars missing -> 503 {"ok":false,"error":"encryption_not_configured"}
+//   * body not an envelope / plaintext not JSON -> 400 {"error":"bad_envelope"}
+//   * HMAC mismatch -> 401 {"error":"bad_signature"}
+// Dispatch results (including admin 401s, 404s and business-rule
+// 200 {ok:false, reason}) are ENVELOPED, with the HTTP status preserved.
+// Infrastructure failures stay plain: 405, 429 busy_retry, 500.
 //
 // Errors: {error:"..."} with HTTP 400/401/404/405/429/500.
 // Business-rule failures for rate/cancel return HTTP 200 with
@@ -14,8 +26,9 @@
 
 const { redis } = require('../lib/redis');
 const logic = require('../lib/logic');
+const crypto = require('../lib/crypto');
 const { withState } = require('../lib/state');
-const { json, readBody } = require('../lib/util');
+const { json, sendEnvelope, readEnvelopeBody } = require('../lib/util');
 
 function isAdmin(state, hash) {
   return (
@@ -32,6 +45,19 @@ function findCaptainById(state, id) {
 }
 function findCaptainByNumber(state, number) {
   return state.captains.find((c) => c.number === number);
+}
+
+// Zone helpers (v2.3): matching is by normalised name (see
+// logic.normalizeZoneName — hamza/teh-marbuta/alef-insensitive).
+function findZoneIndex(state, name) {
+  const want = logic.normalizeZoneName(name);
+  if (!want) return -1;
+  return state.zones.findIndex((z) => logic.normalizeZoneName(z.name) === want);
+}
+
+function validZonePrice(v) {
+  const price = Number(v);
+  return Number.isInteger(price) && price > 0 ? price : null;
 }
 
 // Returns {status, body}. Runs inside withState (tick already ran).
@@ -154,7 +180,10 @@ async function dispatch(state, body, now) {
       cap.number = logic.nextCaptainNumber(state.captains);
       cap.status = 'approved';
       cap.available = true;
-      return { status: 200, body: { ok: true, number: cap.number } };
+      // v2.3: the 7-day free trial starts at approval.
+      cap.trialEndsAt = now + logic.TRIAL_MS;
+      cap.subscribedUntil = 0;
+      return { status: 200, body: { ok: true, number: cap.number, trialEndsAt: cap.trialEndsAt } };
     }
 
     case 'reject': {
@@ -234,6 +263,74 @@ async function dispatch(state, body, now) {
       return { status: 200, body: { ok: true } };
     }
 
+    // ---- v2.3: zones (admin only) ----
+    case 'zoneAdd': {
+      if (!isAdmin(state, body.adminHash)) return { status: 401, body: { error: 'unauthorized' } };
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      const price = validZonePrice(body.price);
+      if (!name || price === null) return { status: 400, body: { error: 'invalid_zone' } };
+      if (findZoneIndex(state, name) >= 0) return { status: 400, body: { error: 'zone_exists' } };
+      state.zones.push({ name, price });
+      return { status: 200, body: { ok: true, zones: state.zones } };
+    }
+
+    case 'zoneUpdate': {
+      if (!isAdmin(state, body.adminHash)) return { status: 401, body: { error: 'unauthorized' } };
+      const price = validZonePrice(body.price);
+      if (price === null) return { status: 400, body: { error: 'invalid_zone' } };
+      const i = findZoneIndex(state, body.name);
+      if (i < 0) return { status: 404, body: { error: 'not_found' } };
+      state.zones[i].price = price; // the stored name spelling is kept
+      return { status: 200, body: { ok: true, zones: state.zones } };
+    }
+
+    case 'zoneDelete': {
+      if (!isAdmin(state, body.adminHash)) return { status: 401, body: { error: 'unauthorized' } };
+      const i = findZoneIndex(state, body.name);
+      if (i < 0) return { status: 404, body: { error: 'not_found' } };
+      state.zones.splice(i, 1);
+      return { status: 200, body: { ok: true, zones: state.zones } };
+    }
+
+    // ---- v2.3: subscription (admin only) ----
+    case 'setSubscription': {
+      if (!isAdmin(state, body.adminHash)) return { status: 401, body: { error: 'unauthorized' } };
+      const cap = findCaptainById(state, body.captainId);
+      if (!cap) return { status: 404, body: { error: 'not_found' } };
+      const until = Number(body.until);
+      if (!Number.isInteger(until) || until < 0) {
+        return { status: 400, body: { error: 'invalid_until' } };
+      }
+      cap.subscribedUntil = until;
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          captain: logic.publicCaptain(cap),
+          status: logic.subscriptionStatus(cap, now),
+        },
+      };
+    }
+
+    case 'setSubscriptionPrice': {
+      if (!isAdmin(state, body.adminHash)) return { status: 401, body: { error: 'unauthorized' } };
+      const price = Number(body.price);
+      if (!Number.isInteger(price) || price < 0) {
+        return { status: 400, body: { error: 'invalid_price' } };
+      }
+      state.subscriptionPrice = price;
+      return { status: 200, body: { ok: true, subscriptionPrice: price } };
+    }
+
+    // ---- v2.3: arrival ----
+    case 'arrived': {
+      const req = findReq(state, body.id);
+      if (!req) return { status: 404, body: { error: 'not_found' } };
+      if (req.status !== 'accepted') return { status: 400, body: { error: 'not_accepted' } };
+      req.arrivedAt = now; // server time — the client never sets this itself
+      return { status: 200, body: { ok: true, req } };
+    }
+
     default:
       return { status: 400, body: { error: 'unknown_action' } };
   }
@@ -241,16 +338,34 @@ async function dispatch(state, body, now) {
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' });
-  const body = readBody(req);
-  if (typeof body.action !== 'string' || !body.action) {
-    return json(res, 400, { error: 'invalid_action' });
+  if (!crypto.isConfigured()) {
+    return json(res, 503, { ok: false, error: 'encryption_not_configured' });
+  }
+  let plaintext;
+  try {
+    plaintext = readEnvelopeBody(req);
+  } catch (e) {
+    if (e && e.message === 'bad_signature') return json(res, 401, { error: 'bad_signature' });
+    if (e && e.message === 'encryption_not_configured') {
+      return json(res, 503, { ok: false, error: 'encryption_not_configured' });
+    }
+    return json(res, 400, { error: 'bad_envelope' });
+  }
+  let body;
+  try {
+    body = JSON.parse(plaintext);
+  } catch {
+    return json(res, 400, { error: 'bad_envelope' });
+  }
+  if (!body || typeof body !== 'object' || typeof body.action !== 'string' || !body.action) {
+    return sendEnvelope(res, 400, { error: 'invalid_action' });
   }
   try {
     const out = await withState(async (state, now) => {
       logic.tick(state, now);
       return dispatch(state, body, now);
     });
-    return json(res, out.status || 200, out.body);
+    return sendEnvelope(res, out.status || 200, out.body);
   } catch (e) {
     if (e && e.message === 'lock_busy') return json(res, 429, { error: 'busy_retry' });
     console.error('[tuktuk-server] /api/action error:', e);
