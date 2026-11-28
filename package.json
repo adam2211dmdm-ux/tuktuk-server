@@ -1,0 +1,1 @@
+{"description":"Online (v2) server for the TukTuk Borg El Arab app — Vercel serverless + Upstash Redis, zero dependencies.","engines":{"node":">=18"},"name":"tuktuk-server","private":true,"scripts":{"test":"node test/local-test.cjs"},"version":"2.0.0"}
