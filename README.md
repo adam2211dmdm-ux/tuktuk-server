@@ -1,4 +1,4 @@
-# TukTuk Borg El Arab — v2 Online Server
+# TukTuk Borg El Arab — v2.3 Online Server
 
 Online (v2) backend for the TukTuk Borg El Arab app (Egypt, Arabic RTL,
 cash-only rides). Replaces the v1 on-phone backend (`LocalBackend`) with
@@ -14,6 +14,10 @@ time (well — poll time; see Honest limits).
 - One Redis key holds the whole state; one GET per poll = 1 Redis
   command. Writes are GET state → mutate → SET state, guarded by a
   short NX lock.
+- **v2.3: the wire is encrypted** (AES-256-CBC + HMAC-SHA256 envelope,
+  the same scheme as CineReels `videos.enc` — see "Encryption" below).
+  **v2.2.1 clients (plain JSON) are rejected — clean cutover, no
+  backwards compatibility.** The app must ship v2.3 with this server.
 
 ## Honest limits — read this first
 
@@ -58,6 +62,60 @@ time (well — poll time; see Honest limits).
    after the first deploy.
 8. **No card payments, ever.** `payment` is `cash` or `transfer` only;
    anything else (e.g. `visa`) is rejected with `400 invalid_payment`.
+9. **v2.3 is a clean cutover — v2.2.1 stops working.** Every encrypted
+   endpoint rejects plain JSON with `400 bad_envelope`, and the app
+   cannot read enveloped responses without the key. Deploy the server
+   AND the v2.3 app together; a v2.2.1 phone will see errors until it
+   updates. `/api/health` stays plain on purpose (health checks).
+10. **Captains approved before v2.3 read as "expired".** The trial
+    clock (`trialEndsAt`) is set at approval, and old state records
+    have it as `0` — so `subscriptionStatus` is `expired` and
+    `assignNext` skips them until the admin sets a subscription
+    (`setSubscription`) for them. On cutover, the admin must renew the
+    existing captain(s) from the admin panel (or they get no offers).
+    New approvals get the 7-day trial automatically.
+
+## Encryption (v2.3) — the CineReels scheme, exactly
+
+Same as CineReels `videos.enc` (`auto_publish_action.py`) + the
+`videos.json.sig` HMAC (`sign_manifest.py`):
+
+- **Cipher:** AES-256-CBC, explicit key + IV, PKCS7 padding —
+  byte-identical to `openssl enc -aes-256-cbc -K <key> -iv <iv>`.
+  Ciphertext is base64, single line.
+- **Envelope:** every payload travels as
+  `{"data":"<base64 ciphertext>","sig":"<hex HMAC-SHA256>"}` where the
+  HMAC is computed over the base64 text itself (encrypt-then-MAC).
+  The HMAC key is **SHA-256 of the encryption-key bytes** (derived,
+  never the raw key).
+- **Key:** a TukTuk-only key pair (`TUKTUK_ENC_KEY` = 64 hex chars,
+  `TUKTUK_ENC_IV` = 32 hex chars) — NOT the CineReels manifest key.
+  Set as Vercel env vars (Step 3.5 below). Never commit it
+  (`.enc_key.txt` is gitignored), never print it, never put it in the
+  app source — the app reads it from its own secure storage.
+- **Which endpoints are enveloped:** `GET /api/state` (response),
+  `POST /api/action` (request + response), `POST /api/idphoto`
+  (request + response), `GET /api/idphoto` (response only — the query
+  params `id` + `adminHash` stay plain). `/api/health` stays plain.
+- **Envelope errors are PLAIN** (so the client can read them without
+  decrypting): env vars missing → `503 {"ok":false,
+  "error":"encryption_not_configured"}` on every encrypted endpoint;
+  body not an envelope / plaintext not JSON → `400
+  {"error":"bad_envelope"}`; HMAC mismatch → `401
+  {"error":"bad_signature"}`. Dispatch results — including admin
+  `401 unauthorized`, `404`s and `200 {ok:false, reason}` — are
+  ENVELOPED with the HTTP status preserved. `405`, `429 busy_retry`
+  and `500 server_error` stay plain.
+- **Client contract:** encrypt the JSON request body with
+  `encryptEnvelope`, send the envelope as the POST body, decrypt the
+  response envelope before parsing. For `GET /api/state` and `GET
+  /api/idphoto`, decrypt the response body the same way. The plaintext
+  inside is exactly the JSON the v2.2.1 contract describes below
+  (same field names, same shapes) — only the transport changed.
+- **Dev helper:** `node test/envelope.cjs enc '<json>'` /
+  `node test/envelope.cjs dec '<envelope>'` (reads the key from env
+  vars or the local `.enc_key.txt`; never prints the key). See the
+  smoke test below.
 
 ## API contract
 
@@ -73,11 +131,11 @@ instead (the client shows a message, it is not an error).
 
 | Endpoint | Method | Request | Response |
 |---|---|---|---|
-| `/api/health` | GET | — | `200 { "ok": true, "mode": "upstash", "redis": "ok", "time": <ms> }` when Redis answers the PING; `200 { "ok": false, "mode": "upstash_error", "redis": "error", "redisError": "<code>", "time": <ms> }` when the env vars are set but Redis is unreachable (see "Diagnosing a 500" below); `200 { "ok": true, "mode": "memory", ... }` with no Upstash env vars. Health **actually PINGs Redis** — the old version reported `mode:"upstash"` from env vars alone, which hid a dead token/URL while every real endpoint 500'd (incident 2026-11-28). |
-| `/api/state` | GET | — | `200 { "ok": true, "state": {...}, "serverTime": <ms> }` — runs `tick()` first (lazy tick). In this response every captain's `idPhotoUri` is `""` (photos are fetched separately). |
-| `/api/action` | POST | `{ "action": "...", ... }` (see below) | `200 { "ok": true, ... }` per action |
-| `/api/idphoto` | POST | `{ "captainId": "...", "data": "<base64 JPEG>" }` | `200 { "ok": true }` — `400` if too big / not a JPEG |
-| `/api/idphoto?id=...&adminHash=...` | GET | adminHash required | `200 { "ok": true, "data": "<base64 JPEG>" }` — `401` wrong/missing hash, `404` no photo |
+| `/api/health` | GET | — | `200 { "ok": true, "mode": "upstash", "redis": "ok", "time": <ms> }` when Redis answers the PING; `200 { "ok": false, "mode": "upstash_error", "redis": "error", "redisError": "<code>", "time": <ms> }` when the env vars are set but Redis is unreachable (see "Diagnosing a 500" below); `200 { "ok": true, "mode": "memory", ... }` with no Upstash env vars. Health **actually PINGs Redis** — the old version reported `mode:"upstash"` from env vars alone, which hid a dead token/URL while every real endpoint 500'd (incident 2026-11-28). **Plain, never enveloped.** |
+| `/api/state` | GET | — | `200` **ENVELOPE** of `{ "ok": true, "state": {...}, "serverTime": <ms> }` — runs `tick()` first (lazy tick). In this response every captain's `idPhotoUri` is `""` (photos are fetched separately). Env vars missing → `503 {"ok":false,"error":"encryption_not_configured"}` (plain). |
+| `/api/action` | POST | **ENVELOPE** of `{ "action": "...", ... }` (see below) | `200` **ENVELOPE** of `{ "ok": true, ... }` per action. Plain body → `400 bad_envelope`; bad HMAC → `401 bad_signature`; env vars missing → `503 encryption_not_configured`. |
+| `/api/idphoto` | POST | **ENVELOPE** of `{ "captainId": "...", "data": "<base64 JPEG>" }` | `200` **ENVELOPE** of `{ "ok": true }` — `400` (enveloped) if too big / not a JPEG |
+| `/api/idphoto?id=...&adminHash=...` | GET | adminHash required (plain query params) | `200` **ENVELOPE** of `{ "ok": true, "data": "<base64 JPEG>" }` — `401` (enveloped) wrong/missing hash, `404` (enveloped) no photo |
 
 ### State shape (the single Redis key `tuktuk:v1:state`)
 
@@ -86,6 +144,8 @@ instead (the client shows a message, it is not an error).
   "captains": [ ... ],
   "requests": [ ... ],
   "complaints": [ ... ],
+  "zones": [ {"name": "الداون تاون", "price": 15}, "..." ],
+  "subscriptionPrice": 0,
   "adminHash": "712af347c7918c53b90bfb927195aa07496dfb41517fafb8523a83d69440ff2b",
   "updatedAt": 0
 }
@@ -99,14 +159,37 @@ actually changes the state.
 **Captain** — exact field names: `id, number, name, phone, idPhotoUri,
 tukPhotoUri, available, lat, lng, locUpdatedAt, status
 (pending|approved|rejected), rejectReason, createdAt, suspended,
-ratingSum, ratingCount`. `number` is `0` until the admin approves.
+ratingSum, ratingCount, acceptedRules, rulesAcceptedAt, trialEndsAt,
+subscribedUntil`. `number` is `0` until the admin approves.
+`trialEndsAt` (ms epoch) is set at approval = approval time + 7 days
+(free trial); `subscribedUntil` (ms epoch) is `0` until the admin
+marks the captain subscribed. Status for offers:
+`subscriptionStatus(captain, now)` = `subscribed` if
+`now <= subscribedUntil`, else `trial` if `now <= trialEndsAt`, else
+`expired` — **expired captains get no offers** until renewed.
+`trialDaysLeft` = whole days left in the trial (ceil, `0` when over).
 
 **Request** — exact field names: `id, customerName, customerPhone,
 pickup, pickupLat, pickupLng, destination, price, counterPrice, status
 (waiting|offered|countered|accepted|done|cancelled), assignedCaptain,
 rejectedBy` (comma list of captain numbers), `createdAt, assignedAt,
 retryAt, payment (cash|transfer only), rating, ratingComment,
-cancelledBy, cancelReason`.
+cancelledBy, cancelReason, arrivedAt`. `arrivedAt` (ms epoch, server
+time) is `0` until the captain arrives — set only by the `arrived`
+action, and only while the request is `accepted`.
+
+**Zone** — `{ name, price }`. Defaults (exact spellings, matching
+`ZonePrices` in the app): الداون تاون 15، مول الاحمدي 20، الصنفره 30،
+مساكن الاماراتيه 50، مساكن الجيش 60. **No "برج العرب الجديدة" line**
+— the city itself is the service area. The admin edits zones from
+the admin panel (`zoneAdd` / `zoneUpdate` / `zoneDelete`); matching is
+by normalised name (hamza / teh-marbuta / alef-insensitive, so
+"الصنفرة" matches "الصنفره") and changes sync to all apps with the
+next poll — no app update needed.
+
+**`subscriptionPrice`** — EGP/month for the captain subscription,
+set by the admin (`setSubscriptionPrice`); `0` = not set yet.
+Customers are always free.
 
 **Complaint** — exact field names: `id, captainNumber, captainName,
 customerName, customerPhone, requestId, destination, price, payment,
@@ -123,7 +206,7 @@ reason, details, createdAt, status (new|warned|suspended|resolved)`.
 | `cancel` | `{ requestId, by, reason }` | Only if status is `waiting`/`offered`/`countered`/`accepted`. Sets `cancelled`, `assignedCaptain 0`, `retryAt 0` — a cancelled request is never re-offered. Returns `{ ok: true, req }` or `{ ok: false, reason: "not_cancellable" }`. `404` if unknown. |
 | `setLocation` | `{ number, lat, lng }` | Updates the captain's `lat`/`lng`/`locUpdatedAt`. `{ ok: true }`. `404` if the number is unknown. |
 | `register` | `{ captain: {...client id, number 0, status pending} }` | **One phone = one record.** Phones are normalised (spaces/dashes stripped, `+20`→`0`, `20xxxxxxxxxxxx`→`0...`): a re-registration with the same phone merges into the existing record (approved > pending > rejected, then newest; ratings merged) and returns it — if an approved record exists it is returned as-is and **no new number** is issued. Returns `{ ok: true, id, captain }`. |
-| `approve` | `{ captainId, adminHash }` | Admin only (`401` otherwise). Pending only (`400 not_pending`). Grants the **smallest free number** (1, 2, 3…; a deleted captain's number is reused), status `approved`, `available true`. Returns `{ ok: true, number }`. |
+| `approve` | `{ captainId, adminHash }` | Admin only (`401` otherwise). Pending only (`400 not_pending`). Grants the **smallest free number** (1, 2, 3…; a deleted captain's number is reused), status `approved`, `available true`. **v2.3: starts the 7-day free trial** — sets `trialEndsAt = now + 7 days`. Returns `{ ok: true, number, trialEndsAt }`. |
 | `reject` | `{ captainId, reason, adminHash }` | Admin only. Pending only. Returns `{ ok: true }`. |
 | `delete` | `{ captainId, adminHash }` | Admin only. Removes the captain (his number is freed for the next approval) and deletes his stored ID photo. `{ ok: true }`. |
 | `setAvailable` | `{ number, available }` | The captain's own toggle. If the captain is suspended and `available` is `true`, availability stays `false`. Returns `{ ok: true, available: <actual> }`. |
@@ -132,6 +215,12 @@ reason, details, createdAt, status (new|warned|suspended|resolved)`.
 | `complaintStatus` | `{ id, status, adminHash }` | Admin only. Status must be `new`/`warned`/`suspended`/`resolved`. `{ ok: true }`. |
 | `checkAdmin` | `{ hash }` | Returns `{ ok: <hash === state.adminHash> }` (HTTP 200 either way). The client sends the SHA-256 hex of the password, never plaintext. |
 | `changeAdmin` | `{ oldHash, newHash }` | `oldHash` must match (`401` otherwise); `newHash` must be 64 hex chars. Sets `adminHash`. `{ ok: true }`. |
+| `zoneAdd` | `{ name, price, adminHash }` | **v2.3, admin only.** Adds a zone. Name must be non-empty, price an integer > 0, else `400 invalid_zone`; a zone with the same normalised name already exists → `400 zone_exists`. Returns `{ ok: true, zones }`. |
+| `zoneUpdate` | `{ name, price, adminHash }` | **v2.3, admin only.** Changes a zone's price, matched by normalised name (hamza-insensitive). Unknown zone → `404 not_found`; bad price → `400 invalid_zone`. The stored name spelling is kept. Returns `{ ok: true, zones }`. |
+| `zoneDelete` | `{ name, adminHash }` | **v2.3, admin only.** Removes a zone (matched by normalised name). Unknown zone → `404 not_found`. Returns `{ ok: true, zones }`. |
+| `setSubscription` | `{ captainId, until, adminHash }` | **v2.3, admin only.** Marks a captain subscribed until `until` (ms epoch, integer ≥ 0; `0` clears it). Bad `until` → `400 invalid_until`; unknown captain → `404`. Returns `{ ok: true, captain, status }` where `status` is `trial` / `subscribed` / `expired`. |
+| `setSubscriptionPrice` | `{ price, adminHash }` | **v2.3, admin only.** Sets the monthly subscription price in EGP (integer ≥ 0; `0` = not set). Bad price → `400 invalid_price`. Returns `{ ok: true, subscriptionPrice }`. |
+| `arrived` | `{ id }` | **v2.3.** The captain arrived at the pickup: sets `arrivedAt` to the **server** time. Only when the request is `accepted` (`400 not_accepted` otherwise); unknown request → `404`. Returns `{ ok: true, req }`. |
 
 ### Queue logic (ported faithfully from v1 `LocalBackend`)
 
@@ -142,7 +231,9 @@ reason, details, createdAt, status (new|warned|suspended|resolved)`.
   just for lacking GPS). Skipped: pending / rejected / suspended /
   unavailable / already-rejected captains, and busy captains (a captain
   with another `offered` / `countered` / `accepted` request is never
-  double-booked).
+  double-booked). **v2.3: expired captains are skipped too** — a
+  captain whose trial is over and who is not subscribed gets no offers
+  until the admin renews him (`setSubscription`).
 - If nobody is eligible: status `waiting`, `retryAt = now + 15 s`.
 - `tick()`: an `offered` request unanswered for **30 s** → the captain
   is added to `rejectedBy` and the request moves to the next captain.
@@ -156,7 +247,7 @@ reason, details, createdAt, status (new|warned|suspended|resolved)`.
 
 | Key | Value | TTL |
 |---|---|---|
-| `tuktuk:v1:state` | JSON `{captains, requests, complaints, adminHash, updatedAt}` | — (permanent) |
+| `tuktuk:v1:state` | JSON `{captains, requests, complaints, zones, subscriptionPrice, adminHash, updatedAt}` | — (permanent) |
 | `tuktuk:v1:lock` | `"1"` (write lock) | 5 s |
 | `tuktuk:v1:photo:<captainId>` | base64 JPEG | 30 days |
 
@@ -174,11 +265,16 @@ tuktuk-server/
   lib/
     redis.js            # Upstash REST client + in-memory fallback
     logic.js            # pure queue/state logic (port of LocalBackend/Store/Geo)
+                         # + v2.3 zones, subscription, arrival
+    crypto.js           # v2.3 AES-256-CBC + HMAC-SHA256 envelope (CineReels scheme)
     state.js            # load/save + NX write lock
-    util.js             # json() / readBody() / sleep()
+    util.js             # json() / readBody() / sleep() + envelope helpers
   test/
-    local-test.cjs      # 89 local tests (pure logic + live HTTP harness)
+    local-test.cjs      # 116 local tests (pure logic + live HTTP harness)
+    crypto-test.cjs     # 68 crypto tests (unit + openssl + encrypted e2e + 503)
+    upstash-path-test.cjs # 11 Upstash-path tests (stubbed fetch)
     serve.cjs           # local HTTP harness (serves api/ on localhost, no Vercel)
+    envelope.cjs        # dev helper: encrypt/decrypt envelopes for curl
   README.md             # this file
   VERIFICATION.md       # what was actually tested here
 ```
@@ -186,18 +282,25 @@ tuktuk-server/
 ## Local test (no deploy, no Upstash)
 
 ```bash
-npm test        # runs test/local-test.cjs — 89 checks, in-memory fallback
+npm test        # runs test/local-test.cjs + test/crypto-test.cjs
+                # + test/upstash-path-test.cjs — 195 checks, in-memory fallback
 ```
 
-Result: **89 passed, 0 failed** (see VERIFICATION.md for the list).
+Result: **195 passed, 0 failed** (see VERIFICATION.md for the list).
 
-To run the harness by hand and poke it with curl:
+To run the harness by hand and poke it with curl (the harness needs
+the test key — any valid 64/32-hex pair works locally):
 
 ```bash
+export TUKTUK_ENC_KEY=1111111111111111111111111111111111111111111111111111111111111111
+export TUKTUK_ENC_IV=22222222222222222222222222222222
 node test/serve.cjs 18731
-# in another terminal:
+# in another terminal (same env vars set):
 curl -s http://localhost:18731/api/health
-curl -s http://localhost:18731/api/state
+BODY=$(node test/envelope.cjs enc '{"action":"checkAdmin","hash":"712af347c7918c53b90bfb927195aa07496dfb41517fafb8523a83d69440ff2b"}')
+curl -s -X POST http://localhost:18731/api/action -H 'Content-Type: application/json' -d "$BODY"
+# the answer is an envelope — decrypt it:
+# node test/envelope.cjs dec '<the {"data","sig"} answer>'
 ```
 
 ## Deploy — Adam's phone steps (خطوات النشر من الموبايل)
@@ -242,6 +345,22 @@ were accepted. Do these steps on your own phone, in your own accounts.
    `UPSTASH_REDIS_REST_*` vars should be there. If they are not, copy
    them from the Upstash dashboard into Vercel manually.
 
+### Step 3.5 — Add the encryption env vars (v2.3 — REQUIRED)
+
+Without these, every encrypted endpoint answers `503
+encryption_not_configured` and the app cannot work at all.
+
+1. In the Vercel dashboard: Project → **Settings → Environment
+   Variables**.
+2. Add **`TUKTUK_ENC_KEY`** = the 64-hex-char key and
+   **`TUKTUK_ENC_IV`** = the 32-hex-char IV (the values are in the
+   local `.enc_key.txt` — they were generated for this project only,
+   they are NOT the CineReels key, and they must never be pasted into
+   GitHub, a chat, or the app source).
+3. Scope: **Production** (tick Production; Preview/Development are
+   optional). Save, then **Redeploy** — env vars only take effect on
+   a new deployment.
+
 ### Step 4 — Deploy (انشر)
 
 1. **Deploy** the project.
@@ -253,13 +372,48 @@ were accepted. Do these steps on your own phone, in your own accounts.
 
 ### Step 5 — Smoke-test (جرّب إن السيرفر شغال)
 
-Replace `BASE` with your real URL:
+Replace `BASE` with your real URL. **v2.3: `/api/state`,
+`/api/action` and `/api/idphoto` are encrypted** — plain curl bodies
+are rejected with `400 bad_envelope`, so use the helper
+(`test/envelope.cjs`, reads the key from `.enc_key.txt` in this
+folder; it never prints the key). Run these from a computer that has
+this folder, with the key file present:
 
 ```bash
 BASE=https://tuktuk-server.vercel.app
 
 # 1. health (expect ok:true, mode:"upstash" — NOT "memory" and NOT "upstash_error")
+#    Health is PLAIN — no encryption needed.
 curl -s $BASE/api/health
+
+# 2. encrypted empty state (expect, after decrypting, ok:true with empty
+#    captains/requests/complaints and the 5 default zones)
+curl -s $BASE/api/state > /tmp/state-env.json
+node test/envelope.cjs dec "$(cat /tmp/state-env.json)"
+
+# 3. wrong admin hash (expect, after decrypting: {"ok":false})
+BODY=$(node test/envelope.cjs enc '{"action":"checkAdmin","hash":"0000000000000000000000000000000000000000000000000000000000000000"}')
+curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' -d "$BODY" > /tmp/ans-env.json
+node test/envelope.cjs dec "$(cat /tmp/ans-env.json)"
+
+# 4. register a captain (use a test name/phone; delete it later from the admin panel)
+BODY=$(node test/envelope.cjs enc '{"action":"register","captain":{"id":"test-cap-1","name":"Test","phone":"01000000000"}}')
+curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' -d "$BODY" > /tmp/ans-env.json
+node test/envelope.cjs dec "$(cat /tmp/ans-env.json)"
+# expect: {"ok":true,"id":"test-cap-1",...} — then check GET /api/state shows him as pending
+```
+
+If `/api/state` answers `503 {"error":"encryption_not_configured"}`,
+the `TUKTUK_ENC_KEY` / `TUKTUK_ENC_IV` env vars are missing — go
+back to Step 3.5, add them, then **Redeploy**.
+
+## Diagnosing a 503 on an encrypted endpoint
+
+| Symptom | Meaning | Fix |
+|---|---|---|
+| `503 {"error":"encryption_not_configured"}` on `/api/state`, `/api/action` or `/api/idphoto` | `TUKTUK_ENC_KEY` / `TUKTUK_ENC_IV` are missing (or malformed) in this deployment | Step 3.5: add both vars in Vercel → Redeploy |
+| `400 {"error":"bad_envelope"}` | The client sent plain JSON (or a malformed envelope) — e.g. a v2.2.1 app | Update the app to v2.3 (enveloped requests) |
+| `401 {"error":"bad_signature"}` | The HMAC does not match — wrong key on one side, or a tampered body | Check the key/IV in Vercel match `.enc_key.txt` exactly (64/32 hex chars, no spaces) → Redeploy if changed |
 
 ## Diagnosing a 500 on /api/state (or /api/action)
 
@@ -288,53 +442,58 @@ Deployments → ⋯ on the latest deployment → Redeploy. After either,
 re-run the smoke test above and confirm `/api/health` says
 `mode:"upstash"` before testing the app.
 
-# 2. empty state (expect ok:true, empty captains/requests/complaints)
-curl -s $BASE/api/state
-
-# 3. wrong admin hash (expect 401)
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d '{"action":"checkAdmin","hash":"0000000000000000000000000000000000000000000000000000000000000000"}'
-# expect: {"ok":false}
-
-# 4. register a captain (use a test name/phone; delete it later from the admin panel)
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d '{"action":"register","captain":{"id":"test-cap-1","name":"Test","phone":"01000000000"}}'
-# expect: {"ok":true,"id":"test-cap-1",...} — then check GET /api/state shows him as pending
-```
-
 If `/api/health` says `"mode":"memory"`, the Upstash env vars are
 missing — go back to Step 3 and link the database, then **Redeploy**
 (Deployments → ⋯ → Redeploy); env vars only take effect on a new
 deployment.
 
+**Never upload `.enc_key.txt` to GitHub** — it is gitignored. If it
+is ever lost, generate a new key pair, set both Vercel vars, redeploy,
+and ship a matching app update (the app and server keys must match).
+
 ## Test with curl (after deploy, full flow)
+
+All `/api/action` calls are enveloped. This helper encrypts a JSON
+body, posts it, and decrypts the answer (run from this folder, with
+`.enc_key.txt` present):
 
 ```bash
 BASE=https://tuktuk-server.vercel.app
 ADMIN=712af347c7918c53b90bfb927195aa07496dfb41517fafb8523a83d69440ff2b
 # ^ the seed hash (already public in the v1 app source). After you change
 # the admin password in the app, use the SHA-256 of YOUR new password instead.
+act() { # act '<json>' — encrypt, POST /api/action, decrypt the answer
+  BODY=$(node test/envelope.cjs enc "$1")
+  curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' -d "$BODY" > /tmp/ans-env.json
+  node test/envelope.cjs dec "$(cat /tmp/ans-env.json)"
+}
+state() { # state — GET /api/state, decrypt the answer
+  curl -s $BASE/api/state > /tmp/state-env.json
+  node test/envelope.cjs dec "$(cat /tmp/state-env.json)"
+}
 
-# register + approve two captains (numbers 1 and 2)
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d '{"action":"register","captain":{"id":"cap-1","name":"Ahmed","phone":"01001112222"}}'
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d "{\"action\":\"approve\",\"captainId\":\"cap-1\",\"adminHash\":\"$ADMIN\"}"
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d '{"action":"register","captain":{"id":"cap-2","name":"Mohamed","phone":"01002223333"}}'
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d "{\"action\":\"approve\",\"captainId\":\"cap-2\",\"adminHash\":\"$ADMIN\"}"
+# register + approve two captains (numbers 1 and 2; approve starts the 7-day trial)
+act '{"action":"register","captain":{"id":"cap-1","name":"Ahmed","phone":"01001112222"}}'
+act "{\"action\":\"approve\",\"captainId\":\"cap-1\",\"adminHash\":\"$ADMIN\"}"
+act '{"action":"register","captain":{"id":"cap-2","name":"Mohamed","phone":"01002223333"}}'
+act "{\"action\":\"approve\",\"captainId\":\"cap-2\",\"adminHash\":\"$ADMIN\"}"
 
 # create a request (expect offered to captain #1 — number order, no GPS)
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d '{"action":"create","req":{"id":"req-1","customerName":"Ayman","customerPhone":"01009998888","pickup":"موقعي الحالي","pickupLat":0,"pickupLng":0,"destination":"الجامعة","price":60,"payment":"cash","status":"waiting","createdAt":0}}'
+act '{"action":"create","req":{"id":"req-1","customerName":"Ayman","customerPhone":"01009998888","pickup":"موقعي الحالي","pickupLat":0,"pickupLng":0,"destination":"الجامعة","price":60,"payment":"cash","status":"waiting","createdAt":0}}'
 
 # see it in the state
-curl -s $BASE/api/state
+state
+
+# accept it, then mark arrival (expect arrivedAt = server time)
+act '{"action":"save","req":{"id":"req-1","customerName":"Ayman","customerPhone":"01009998888","pickup":"موقعي الحالي","pickupLat":0,"pickupLng":0,"destination":"الجامعة","price":60,"payment":"cash","status":"accepted","assignedCaptain":1,"createdAt":0}}'
+act '{"action":"arrived","id":"req-1"}'
+
+# zones: add one, then check the state shows it
+act "{\"action\":\"zoneAdd\",\"name\":\"شارع الجامعة\",\"price\":25,\"adminHash\":\"$ADMIN\"}"
+state
 
 # cancel it (expect ok:true, status cancelled)
-curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
-  -d '{"action":"cancel","requestId":"req-1","by":"customer","reason":"test"}'
+act '{"action":"cancel","requestId":"req-1","by":"customer","reason":"test"}'
 ```
 
 ## Not verified here
@@ -352,4 +511,8 @@ curl -s -X POST $BASE/api/action -H 'Content-Type: application/json' \
 - **No Android client test** — the client is built by a sibling agent
   against this same frozen spec; the two sides meet at the API
   contract above.
-
+- **No live v2.3 deploy** — the encrypted endpoints, the Vercel env
+  vars and the v2.2.1 cutover were verified only locally (in-memory
+  store + stubbed Upstash). After deploy, run the Step 5 smoke test
+  and confirm `/api/state` decrypts to the 5 default zones before
+  shipping the v2.3 app.

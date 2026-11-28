@@ -1,5 +1,138 @@
 # VERIFICATION.md — TukTuk v2 online server
 
+Date: 2026-11-28 (v2.3 section added 2026-11-28 ~23:11 EET). Run by the
+server agent (no Vercel account, no Upstash instance, no deploy from here).
+
+## Test command (v2.3)
+
+```bash
+cd ~/workspace/goals/goal/files/tuktuk-server
+npm test        # node test/local-test.cjs && node test/crypto-test.cjs
+                #   && node test/upstash-path-test.cjs
+```
+
+## Result (v2.3): 195 passed, 0 failed (116 local + 68 crypto + 11 Upstash-path)
+
+### (D) Crypto tests — new in v2.3 (68 checks, `test/crypto-test.cjs`)
+
+- **Unit (`lib/crypto.js`):** round-trip for JSON / Arabic+emoji /
+  empty / 5 KB plaintexts; envelope is `{data, sig}` only, base64
+  single line, sig 64 hex chars. `sig` verified independently as
+  `HMAC-SHA256(SHA256(key bytes), base64 ciphertext)`.
+- **openssl cross-check (both directions):** Node ciphertext decrypts
+  with `openssl enc -d -aes-256-cbc -K <key> -iv <iv>`, and openssl
+  ciphertext (with a Node-computed HMAC) decrypts with
+  `decryptEnvelope` — the scheme is byte-identical to CineReels
+  `videos.enc`.
+- **Tamper rejection:** flipping one base64 char of the ciphertext →
+  `bad_signature`; wrong sig / another envelope's sig →
+  `bad_signature`; wrong key → `bad_signature`. Malformed envelopes
+  (null, array, missing `data`/`sig`, non-string data, garbage sig,
+  garbage base64) → `bad_envelope`. Missing/malformed env vars →
+  `isConfigured() false`, encrypt/decrypt throw
+  `encryption_not_configured`.
+- **Live encrypted e2e (real `api/` handlers via `test/serve.cjs`):**
+  tampered envelope over HTTP → `401 bad_signature` (plain);
+  plain body → `400 bad_envelope`; `GET /api/state` returns an
+  envelope (`data`+`sig` only) that decrypts to the 5 default zones.
+  Full flow: register → approve (trialEndsAt ≈ now+7d) → create
+  offered to the on-trial captain → **zones** (add ok, duplicate →
+  `zone_exists`, empty name / price 0 / fractional price →
+  `invalid_zone`, update by hamza-variant name `الصنفرة` → updates
+  `الصنفره` and keeps its spelling, unknown → `404`, delete ok then
+  `404`, zones survive the state round-trip) → **subscription**
+  (`setSubscriptionPrice` 100 ok / negative → `invalid_price` /
+  wrong hash → `401`, visible in state; `setSubscription` until=0
+  ok, past `until` + live trial → status `trial`, future `until` →
+  status `subscribed`, unknown captain → `404`, negative `until` →
+  `invalid_until`, wrong hash → `401`) → **arrival** (on an offered
+  request → `400 not_accepted`; save to `accepted` → `arrived` ok,
+  `arrivedAt` = server time, visible in state; unknown → `404`) →
+  **idphoto** upload + GET over the envelope, plain POST →
+  `400 bad_envelope`.
+- **No-env server (second harness, no `TUKTUK_ENC_*`):** `/api/health`
+  stays plain 200; `GET /api/state`, `POST /api/action`, `POST/GET
+  /api/idphoto` → `503 encryption_not_configured`.
+- **Limits of the e2e:** an *expired* captain getting no offers is
+  covered only by the pure-logic tests (below) — the HTTP API has no
+  admin "set trial" action, so a trial cannot be forced into the past
+  over HTTP. The `expired` status itself is exercised over HTTP via
+  `setSubscription` with a past `until` only when the trial is also
+  over, which cannot be arranged through the API.
+
+### (A) Pure-logic tests — v2.3 additions (in `test/local-test.cjs`)
+
+- `subscriptionStatus`: subscribed while `now <= subscribedUntil`;
+  trial while `now <= trialEndsAt`; expired when both are past;
+  `0/0` (pre-v2.3 record) is expired; subscription beats an expired
+  trial. `trialDaysLeft`: 7 days from approval, part-day counts as 1,
+  0 once over.
+- `assignNext` skips an expired captain even when he is nearest; a
+  subscribed captain past his trial is still offered. (The logic-test
+  captains now carry a live `trialEndsAt` — a captain with no trial
+  or subscription at all gets no offers, by design.)
+- Zones: `emptyState` has exactly the 5 defaults with the exact
+  spellings (الداون تاون 15، مول الاحمدي 20، الصنفره 30، مساكن
+  الاماراتيه 50، مساكن الجيش 60), no Borg El Arab line;
+  `subscriptionPrice` defaults to 0; an old state without `zones`
+  gets the defaults, an explicit empty `zones` array stays empty;
+  `normalizeZoneName` is hamza/teh-marbuta-insensitive and strips
+  diacritics / collapses spaces.
+- `normalizeReq.arrivedAt` defaults to 0; `normalizeCaptain`
+  `trialEndsAt`/`subscribedUntil` default to 0.
+
+### (B) Live HTTP tests — v2.3 changes
+
+All calls now go through the envelope (`encPost`/`encGet` with a
+fixed test-only key `0x11…/0x22…` — NOT the real key); a plain
+(unenveloped) `POST /api/action` → `400 bad_envelope`. New checks:
+empty state carries the 5 default zones + `subscriptionPrice 0`;
+`approve` returns `trialEndsAt` ≈ now+7d and the stored captain
+carries it with `subscribedUntil 0`. All pre-v2.3 HTTP checks still
+pass unchanged (queue, ratings, suspend, complaints, admin gating,
+idphoto round-trip, payment validation).
+
+### (E) Upstash-path tests — v2.3 changes
+
+`test/upstash-path-test.cjs` now sets a test-only key (`0x66…/0x77…`),
+encrypts the `register` call and decrypts enveloped state/action
+responses; all 11 checks pass unchanged in behaviour.
+
+### (F) Manual check with the REAL key (local only, key never printed)
+
+`test/envelope.cjs` (dev helper) + `test/serve.cjs` with the real
+`.enc_key.txt` loaded: encrypted `checkAdmin` → decrypted
+`{"ok":true}`; encrypted `GET /api/state` → decrypted state with the
+5 default zones. The real key value never appeared in any output.
+
+## Not verified here (v2.3 additions)
+
+- **No live Vercel deploy** (no account here) — deploy is Adam's
+  phone steps in README.md (including the new Step 3.5: set
+  `TUKTUK_ENC_KEY` / `TUKTUK_ENC_IV` in Vercel, then Redeploy).
+- **No real Upstash instance** — the Upstash REST path in
+  `lib/redis.js` was not exercised against a live database; only the
+  in-memory fallback ran. First-deploy curl smoke test in the README
+  covers this.
+- **No Android client test** — the v2.3 app is built by a sibling
+  agent against the frozen contract in README.md ("Encryption" +
+  actions table). The two sides meet there; the first live check is
+  the Step 5 smoke test (decrypted state shows the 5 default zones).
+- **No load test.**
+- **No live Upstash check of the fix** — the new `upstash_error`
+  health reporting was verified only against a stubbed `fetch`; the
+  first live `/api/health` read after redeploy is the real check.
+- **Cutover risk (by design, not a bug):** v2.2.1 clients are
+  rejected (`400 bad_envelope`) and cannot read enveloped responses.
+  The server and the v2.3 app must go live together. Also: captains
+  approved before v2.3 have `trialEndsAt = 0`, read as `expired`,
+  and get no offers until the admin renews them with
+  `setSubscription` — see README.md "Honest limits" item 10.
+
+---
+
+## Previous verification (v2.0–v2.2, kept for reference)
+
 Date: 2026-11-28. Run by the server agent (no Vercel account, no
 Upstash instance, no deploy from here).
 
@@ -165,3 +298,9 @@ live HTTP tests below had already covered the same paths end-to-end.
 - **No live Upstash check of the fix** — the new `upstash_error`
   health reporting was verified only against a stubbed `fetch`; the
   first live `/api/health` read after redeploy is the real check.
+
+## v2.3 cutover migration (final integration, 2026-11-28)
+
+- **Problem found at integration:** captains approved before v2.3 have `trialEndsAt = 0` and `subscribedUntil = 0`, so `subscriptionStatus()` reads "expired" and `assignNext` skips them until the admin renews them.
+- **Fix:** `logic.tick()` now starts a 7-day trial NOW for any approved captain with both fields 0 — one-time (once set, non-zero, never re-applied) and persisted by `withState` on the first request after cutover. The app's `LocalBackend.tick()` does the same for local mode. Tests added on both sides (server: 3 new checks in `local-test.cjs`; app: covered by SubscriptionTest/FlowTest).
+- **Test totals after the fix:** `npm test` 198/198 (local 119 + crypto 68 + upstash-path 11).
