@@ -102,6 +102,12 @@ async function dispatch(state, body, now) {
       }
       if (i >= 0) state.requests[i] = req;
       else state.requests.push(req);
+      // v2.5.5 (Adam 2026-11-29 17:15): a completed trip records
+      // one earnings entry (captain + agreed fare + completion
+      // time) — idempotent by requestId, so a re-save of the same
+      // done trip never double-counts it. Cancelled trips are
+      // never recorded (recordEarning only takes 'done').
+      if (req.status === 'done') logic.recordEarning(state, req, now);
       return { status: 200, body: { ok: true, req } };
     }
 
@@ -114,6 +120,58 @@ async function dispatch(state, body, now) {
       req.rejectedBy = '';
       req.retryAt = 0;
       logic.assignNext(state, req, now);
+      return { status: 200, body: { ok: true, req } };
+    }
+
+    // ---- v2.5.5: return-fee surcharge (Adam 2026-11-29 17:15) ----
+    // { action:'acceptSurcharge', requestId, surcharge? }
+    // The customer accepts the offered return fee — the suggested
+    // RETURN_FEE (20) or a NEGOTIATED return amount he typed (the
+    // 20 is a proposal, not imposed). Sets surcharge, price =
+    // basePrice + surcharge, clears the decliners list and
+    // re-offers IMMEDIATELY (the far captains who passed on the
+    // old price see the new one). Only on a live waiting/offered
+    // request that was actually offered the fee.
+    case 'acceptSurcharge': {
+      const req = findReq(state, body.requestId);
+      if (!req) return { status: 404, body: { error: 'not_found' } };
+      if (req.status !== 'waiting' && req.status !== 'offered') {
+        return { status: 400, body: { error: 'not_offerable' } };
+      }
+      if (!req.surchargeOffered) {
+        return { status: 200, body: { ok: false, reason: 'not_offered' } };
+      }
+      let amount;
+      if (body.surcharge === undefined || body.surcharge === null || body.surcharge === '') {
+        amount = logic.RETURN_FEE;
+      } else {
+        amount = Number(body.surcharge);
+        if (!Number.isInteger(amount) || amount <= 0) {
+          return { status: 200, body: { ok: false, reason: 'invalid_surcharge' } };
+        }
+      }
+      if (!req.basePrice) req.basePrice = req.price;
+      req.surcharge = amount;
+      req.price = req.basePrice + amount;
+      req.surchargeOffered = false;
+      req.rejectedBy = '';
+      req.retryAt = 0;
+      logic.assignNext(state, req, now);
+      return { status: 200, body: { ok: true, req } };
+    }
+
+    // ---- v2.5.5: decline the return fee ("لأ، استنى كده") ----
+    // The request keeps waiting at the ORIGINAL price and the
+    // offer never appears again for this request (surchargeDeclined
+    // blocks tick() from re-offering it).
+    case 'declineSurcharge': {
+      const req = findReq(state, body.requestId);
+      if (!req) return { status: 404, body: { error: 'not_found' } };
+      if (req.status !== 'waiting' && req.status !== 'offered') {
+        return { status: 400, body: { error: 'not_offerable' } };
+      }
+      req.surchargeOffered = false;
+      req.surchargeDeclined = true;
       return { status: 200, body: { ok: true, req } };
     }
 
@@ -283,8 +341,11 @@ async function dispatch(state, body, now) {
       const removed = state.captains[i];
       state.captains.splice(i, 1);
       // The deleted captain's number is freed (nextCaptainNumber
-      // reuses the smallest free number). Drop his stored ID photo too.
+      // reuses the smallest free number). Drop his stored photos
+      // too — ID, verification (face) and profile (capprofile).
       await redis.del(logic.PHOTO_KEY_PREFIX + removed.id);
+      await redis.del(logic.FACE_KEY_PREFIX + removed.id);
+      await redis.del(logic.CAP_PROFILE_KEY_PREFIX + removed.id);
       return { status: 200, body: { ok: true } };
     }
 
