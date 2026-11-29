@@ -1,14 +1,21 @@
-// api/idphoto.js — captain ID photos, stored separately from the state.
+// api/idphoto.js — captain ID photos + face photos, stored
+// separately from the state.
 //
-// POST /api/idphoto (ENVELOPED {captainId, data}) — data = base64 JPEG,
-// decoded size <= 250KB (the client downscales to 800px q60 first).
-// Stored in Redis as tuktuk:v1:photo:<captainId>, TTL 30 days.
+// POST /api/idphoto (ENVELOPED {captainId, data, kind?}) — data =
+// base64 JPEG, decoded size <= 250KB (the client downscales to
+// 800px q60 first). kind "face" stores under tuktuk:v1:face:
+// <captainId>; kind "id" or missing stores under tuktuk:v1:photo:
+// <captainId>. TTL 30 days. The two photos live in separate keys so
+// one can never overwrite the other.
 // -> ENVELOPED {ok:true}
-//   400 {error:"photo_too_large"} / {error:"invalid_photo"}
-// GET /api/idphoto?id=<captainId>&adminHash=<hex> -> ENVELOPED {ok:true, data}
+//   400 {error:"photo_too_large"} / {error:"invalid_photo"} /
+//   {error:"invalid_kind"}
+// GET /api/idphoto?id=<captainId>&kind=<id|face>&adminHash=<hex>
+// -> ENVELOPED {ok:true, data}
 //   adminHash is REQUIRED and must match state.adminHash, else 401.
-//   404 {error:"not_found"} when no photo is stored for that captain.
-//   The data is returned as base64 (same form the client uploaded).
+//   404 {error:"not_found"} when no photo is stored for that
+//   captain+kind. The data is returned as base64 (same form the
+//   client uploaded).
 //
 // v2.3: request AND response are ENVELOPES {"data","sig"} (see
 // lib/crypto.js). The GET query params (id + adminHash) stay plain —
@@ -44,6 +51,17 @@ function decodePhoto(data) {
   return { buf };
 }
 
+// v2.4: which Redis key a photo goes under. "face" -> the
+// face-photo key; "id" / missing / anything else -> the ID-photo
+// key. Returns null for an unknown kind.
+function photoKey(captainId, kind) {
+  if (kind === undefined || kind === null || kind === '' || kind === 'id') {
+    return logic.PHOTO_KEY_PREFIX + captainId;
+  }
+  if (kind === 'face') return logic.FACE_KEY_PREFIX + captainId;
+  return null;
+}
+
 // Maps an envelope-decrypt throw to its plain HTTP error response.
 function envelopeError(res, e) {
   if (e && e.message === 'bad_signature') return json(res, 401, { error: 'bad_signature' });
@@ -76,11 +94,13 @@ module.exports = async (req, res) => {
     }
     const captainId = typeof body.captainId === 'string' ? body.captainId : '';
     if (!captainId) return sendEnvelope(res, 400, { error: 'invalid_captain_id' });
+    const key = photoKey(captainId, body.kind);
+    if (!key) return sendEnvelope(res, 400, { error: 'invalid_kind' });
     const decoded = decodePhoto(body.data);
     if (decoded.error) return sendEnvelope(res, 400, { error: decoded.error });
     try {
       await redis.set(
-        logic.PHOTO_KEY_PREFIX + captainId,
+        key,
         decoded.buf.toString('base64'),
         { ex: logic.PHOTO_TTL_SEC }
       );
@@ -91,10 +111,11 @@ module.exports = async (req, res) => {
     }
   }
 
-  // GET — query params stay plain (id + adminHash), body is enveloped.
+  // GET — query params stay plain (id + kind + adminHash), body is enveloped.
   const q = req.query || {};
   const captainId = typeof q.id === 'string' ? q.id : '';
   const adminHash = typeof q.adminHash === 'string' ? q.adminHash : '';
+  const kind = typeof q.kind === 'string' ? q.kind : '';
   try {
     const state = await loadState();
     if (
@@ -104,7 +125,9 @@ module.exports = async (req, res) => {
       return sendEnvelope(res, 401, { error: 'unauthorized' });
     }
     if (!captainId) return sendEnvelope(res, 400, { error: 'invalid_captain_id' });
-    const data = await redis.get(logic.PHOTO_KEY_PREFIX + captainId);
+    const key = photoKey(captainId, kind);
+    if (!key) return sendEnvelope(res, 400, { error: 'invalid_kind' });
+    const data = await redis.get(key);
     if (!data) return sendEnvelope(res, 404, { error: 'not_found' });
     return sendEnvelope(res, 200, { ok: true, data });
   } catch (e) {

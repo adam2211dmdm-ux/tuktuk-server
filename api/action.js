@@ -83,6 +83,17 @@ async function dispatch(state, body, now) {
       const req = logic.normalizeReq(body.req || {});
       if (!req.id) return { status: 400, body: { error: 'invalid_req' } };
       const i = state.requests.findIndex((r) => r.id === req.id);
+      const old = i >= 0 ? state.requests[i] : null;
+      // v2.4 chat retention: the trip ends here (done/cancelled) —
+      // stamp endedAt once (kept if it was already set, so a
+      // re-save never restarts the 15 minutes). A live status
+      // clears it (a request cannot go back from done, but an old
+      // client re-saving must not leave a stale end time).
+      if (req.status === 'done' || req.status === 'cancelled') {
+        if (!req.endedAt) req.endedAt = old && old.endedAt ? old.endedAt : now;
+      } else {
+        req.endedAt = 0;
+      }
       if (i >= 0) state.requests[i] = req;
       else state.requests.push(req);
       return { status: 200, body: { ok: true, req } };
@@ -134,6 +145,7 @@ async function dispatch(state, body, now) {
       req.assignedCaptain = 0;
       req.assignedAt = 0;
       req.retryAt = 0; // a cancelled request is never re-offered
+      req.endedAt = now; // v2.4 chat retention: the 15 minutes start here
       return { status: 200, body: { ok: true, req } };
     }
 
@@ -329,6 +341,21 @@ async function dispatch(state, body, now) {
       if (req.status !== 'accepted') return { status: 400, body: { error: 'not_accepted' } };
       req.arrivedAt = now; // server time — the client never sets this itself
       return { status: 200, body: { ok: true, req } };
+    }
+
+    // ---- v2.4: trip chat (Adam 2026-11-29 13:32) ----
+    // { action:'chat', requestId, from:'customer'|'captain', text }
+    // Messages ride inside the request in /api/state, so both phones
+    // see them on the next 5s poll. The body travels inside the same
+    // AES+HMAC envelope as every other action (the handler unwraps
+    // it before dispatch). Unknown request -> 404; bad sender /
+    // empty or >200-char text / non-accepted request -> 400.
+    case 'chat': {
+      const req = findReq(state, body.requestId);
+      if (!req) return { status: 404, body: { error: 'not_found' } };
+      const res = logic.appendChatMessage(req, body.from, body.text, now);
+      if (!res.ok) return { status: 400, body: { error: res.error } };
+      return { status: 200, body: { ok: true, req, message: res.message } };
     }
 
     default:
