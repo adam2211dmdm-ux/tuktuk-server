@@ -2,8 +2,56 @@
 
 Date: 2026-11-28 (v2.3 section added 2026-11-28 ~23:11 EET; v2.4
 section added 2026-11-29 ~13:33 EET, chat add-on + 15-min
-retention 2026-11-29 ~13:40 EET). Run by the server agent (no
-Vercel account, no Upstash instance, no deploy from here).
+retention 2026-11-29 ~13:40 EET; v2.5 section added 2026-11-29
+~12:10 EET). Run by the server agent (no Vercel account, no
+Upstash instance, no deploy from here).
+
+## v2.5 result: 277 passed, 0 failed (198 local + 68 crypto + 11 Upstash-path)
+
+New v2.5 checks (+31 over the v2.4 baseline of 246):
+
+- **Customers — pure logic (+9, `test/local-test.cjs`,
+  `logicTests()`):** `normalizeCustomer` normalises the phone
+  (`+20 100 222-3333` → `01002223333`) and defaults photo /
+  ratings to empty / 0; `normalizeReq` defaults
+  `customerRating` to 0 and keeps it + the comment when set;
+  `dedupeCustomers` — same phone in two formats = one record
+  with ratings summed; newer name wins, older kept when the
+  newer is empty; newer face photo wins, older kept when the
+  newer is empty; `publicCustomer` strips `facePhotoUri`;
+  `upsertCustomer` creates a stub, fills an empty name only,
+  same record twice; `emptyState` has `customers: []` and an
+  old state without `customers` → `[]`; `publicState`
+  includes customers with the photo stripped.
+- **Customers — HTTP (+15):** `registerCustomer` ok, phone
+  normalised, visible in `state.customers` with the photo
+  stripped; same phone twice = one record, newer name wins;
+  empty phone → `400 invalid_customer`; `create` offers the
+  trip AND upserts the customer stub (name + phone, no rating
+  yet); `rateCustomer` before done → `not_done`; done trip ok
+  (`customerRating` 4 on the request, `ratingSum` 4 /
+  `ratingCount` 1 on the customer); does NOT touch the
+  captain rating (sum/count unchanged) and does NOT set the
+  captain-side `rating`; second rating →
+  `already_rated`; invalid stars (9) → `invalid_stars`;
+  unknown request → `404`; `rate` after `rateCustomer` ok —
+  both ratings live side by side (captain 5, customer 4).
+- **Customer face photo — HTTP (+7, the `kind:"customer"`
+  idphoto block):** GET customer before upload → 404; upload
+  ok (`customerPhone` field); GET customer returns the data;
+  GET `face` and GET `id` for the customer phone → 404
+  (separation); a captain face upload under the same id
+  succeeds AND the customer photo stays intact afterwards.
+
+Files changed for v2.5: `lib/logic.js` (`CUST_FACE_KEY_PREFIX`,
+`normalizeCustomer`, `dedupeCustomers`, `publicCustomer`,
+`upsertCustomer`, `findCustomerByPhone`, `customers` in
+`emptyState` / `normalizeState` / `publicState`,
+`customerRating` fields in `normalizeReq`, exports),
+`api/action.js` (`registerCustomer`, `rateCustomer`, `create`
+upserts a customer stub), `api/idphoto.js` (`kind:"customer"`,
+`customerPhone` alias on POST and GET), `test/local-test.cjs`
+(31 new checks), `package.json` (2.5.0).
 
 ## v2.4 result: 246 passed, 0 failed (167 local + 68 crypto + 11 Upstash-path)
 

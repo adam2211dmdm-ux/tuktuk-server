@@ -1,4 +1,4 @@
-# TukTuk Borg El Arab — v2.4 Online Server
+# TukTuk Borg El Arab — v2.5 Online Server
 
 Online (v2) backend for the TukTuk Borg El Arab app (Egypt, Arabic RTL,
 cash-only rides). Replaces the v1 on-phone backend (`LocalBackend`) with
@@ -6,7 +6,47 @@ one shared state that every phone polls, so a customer on one phone and
 a captain on another phone see the same queue, offers and trips in real
 time (well — poll time; see Honest limits).
 
-## v2.4 (2026-11-29) — face photo on the same idphoto endpoint
+## v2.5 (2026-11-29) — customers: face photo + rating (Adam 13:51)
+
+- **Customer records:** the state gains `customers: []` —
+  `{phone, name, facePhotoUri, ratingSum, ratingCount,
+  createdAt}`, keyed by NORMALISED phone (no id, no status).
+  `normalizeCustomer` / `dedupeCustomers` / `publicCustomer`
+  mirror the captain helpers (same merge rule: newer non-empty
+  name/photo wins, ratings summed). `publicState` strips
+  `facePhotoUri` to `""` together with the captain photos —
+  photos are never in the state and are fetched separately.
+- **`registerCustomer` (`POST /api/action`):** explicit
+  (re-)registration — newer non-empty name wins, the photo
+  marker is never erased by an empty one, empty phone →
+  `400 invalid_customer`. **`create` upserts a customer stub**
+  (name fills an empty name only, ratings untouched) so every
+  requesting customer has a record even from an old client.
+- **Customer face photo:** `POST /api/idphoto` accepts
+  `kind:"customer"` (id sent as `customerPhone`, alias of
+  `captainId`) and stores the bytes under
+  `tuktuk:v1:custface:<normalisedPhone>`
+  (`CUST_FACE_KEY_PREFIX`); `GET /api/idphoto?kind=customer&id=<phone>`
+  fetches them. A separate key, so a customer photo can never
+  overwrite a captain photo (and vice versa); unknown kind is
+  `400 invalid_kind` as before.
+- **`rateCustomer` (`POST /api/action`, `{ requestId, stars,
+  comment }`):** the mirror image of `rate` — the captain
+  rates the customer 1–5 stars + optional comment after a
+  finished trip. Done trip only (`not_done`), one rating per
+  trip per side (`already_rated`), stars 1–5
+  (`invalid_stars`), unknown request → `404`. Updates the
+  customer's `ratingSum`/`ratingCount` and the request's
+  `customerRating` / `customerRatingComment`; never touches
+  the captain-side `rating`. The two ratings are independent.
+- **Cutover:** the v2.4 server has no `customers` array, no
+  `registerCustomer` / `rateCustomer` actions and no
+  `kind:"customer"` support — a v2.5 app talking to it gets
+  `400 unknown_action` / `400 invalid_kind` and the customer
+  photo + rating silently do nothing. **Server + app must go
+  live together.** `package.json` version 2.5.0. Tests: `npm
+  test` 277/277 (local 198 + crypto 68 + upstash-path 11),
+  +31 new v2.5 checks (see `VERIFICATION.md`).
 
 - **Face photo (Adam 2026-11-29 13:23):** `POST /api/idphoto`
   accepts an optional `kind` in the enveloped body — `"face"`
@@ -574,4 +614,3 @@ act '{"action":"cancel","requestId":"req-1","by":"customer","reason":"test"}'
   store + stubbed Upstash). After deploy, run the Step 5 smoke test
   and confirm `/api/state` decrypts to the 5 default zones before
   shipping the v2.3 app.
-
