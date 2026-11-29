@@ -1,12 +1,16 @@
-// api/idphoto.js — captain ID photos + face photos, stored
-// separately from the state.
+// api/idphoto.js — captain ID photos + face photos + CUSTOMER
+// face photos, stored separately from the state.
 //
 // POST /api/idphoto (ENVELOPED {captainId, data, kind?}) — data =
 // base64 JPEG, decoded size <= 250KB (the client downscales to
 // 800px q60 first). kind "face" stores under tuktuk:v1:face:
 // <captainId>; kind "id" or missing stores under tuktuk:v1:photo:
-// <captainId>. TTL 30 days. The two photos live in separate keys so
-// one can never overwrite the other.
+// <captainId>; kind "customer" stores the CUSTOMER's clear face
+// photo under tuktuk:v1:custface:<normalisedPhone> (customers have
+// no captain id — the phone IS the key). TTL 30 days. The three
+// photos live in separate keys so one can never overwrite another.
+// For kind "customer" the id may be sent as `customerPhone`
+// instead of `captainId` (same value, clearer name).
 // -> ENVELOPED {ok:true}
 //   400 {error:"photo_too_large"} / {error:"invalid_photo"} /
 //   {error:"invalid_kind"}
@@ -53,12 +57,14 @@ function decodePhoto(data) {
 
 // v2.4: which Redis key a photo goes under. "face" -> the
 // face-photo key; "id" / missing / anything else -> the ID-photo
-// key. Returns null for an unknown kind.
-function photoKey(captainId, kind) {
+// key. v2.5: "customer" -> the customer face-photo key, keyed by
+// the NORMALISED phone. Returns null for an unknown kind.
+function photoKey(id, kind) {
   if (kind === undefined || kind === null || kind === '' || kind === 'id') {
-    return logic.PHOTO_KEY_PREFIX + captainId;
+    return logic.PHOTO_KEY_PREFIX + id;
   }
-  if (kind === 'face') return logic.FACE_KEY_PREFIX + captainId;
+  if (kind === 'face') return logic.FACE_KEY_PREFIX + id;
+  if (kind === 'customer') return logic.CUST_FACE_KEY_PREFIX + logic.normalizePhone(id);
   return null;
 }
 
@@ -92,7 +98,12 @@ module.exports = async (req, res) => {
     } catch {
       return json(res, 400, { error: 'bad_envelope' });
     }
-    const captainId = typeof body.captainId === 'string' ? body.captainId : '';
+    const captainId =
+      typeof body.captainId === 'string' && body.captainId
+        ? body.captainId
+        : typeof body.customerPhone === 'string'
+          ? body.customerPhone
+          : '';
     if (!captainId) return sendEnvelope(res, 400, { error: 'invalid_captain_id' });
     const key = photoKey(captainId, body.kind);
     if (!key) return sendEnvelope(res, 400, { error: 'invalid_kind' });
@@ -113,7 +124,12 @@ module.exports = async (req, res) => {
 
   // GET — query params stay plain (id + kind + adminHash), body is enveloped.
   const q = req.query || {};
-  const captainId = typeof q.id === 'string' ? q.id : '';
+  const captainId =
+    typeof q.id === 'string' && q.id
+      ? q.id
+      : typeof q.customerPhone === 'string'
+        ? q.customerPhone
+        : '';
   const adminHash = typeof q.adminHash === 'string' ? q.adminHash : '';
   const kind = typeof q.kind === 'string' ? q.kind : '';
   try {

@@ -75,6 +75,12 @@ async function dispatch(state, body, now) {
       if (existing) return { status: 200, body: { ok: true, req: existing } }; // idempotent
       if (!req.createdAt) req.createdAt = now;
       state.requests.push(req);
+      // v2.5: every requesting customer gets a record (stub when the
+      // customer never sent registerCustomer — e.g. an old client) so
+      // the captain can see his photo + rating on the offer card and
+      // the admin sees him in the customers list. Ratings are never
+      // touched here; the name only fills an empty one.
+      logic.upsertCustomer(state, req.customerPhone, req.customerName);
       logic.assignNext(state, req, now);
       return { status: 200, body: { ok: true, req } };
     }
@@ -131,6 +137,58 @@ async function dispatch(state, body, now) {
         cap.ratingCount += 1;
       }
       return { status: 200, body: { ok: true, req } };
+    }
+
+    // ---- v2.5: the captain rates the CUSTOMER (Adam 2026-11-29
+    // 13:51) — mirrors 'rate' exactly, but on the other side: 1-5
+    // stars + optional comment after a finished trip, one rating
+    // per trip (a second rating is refused with already_rated).
+    // The customer's average shows on his profile, on the request
+    // card the captain sees BEFORE accepting, and in the admin panel.
+    case 'rateCustomer': {
+      const req = findReq(state, body.requestId);
+      if (!req) return { status: 404, body: { error: 'not_found' } };
+      const stars = Number(body.stars);
+      if (!Number.isInteger(stars) || stars < 1 || stars > 5) {
+        return { status: 200, body: { ok: false, reason: 'invalid_stars' } };
+      }
+      if (req.status !== 'done') return { status: 200, body: { ok: false, reason: 'not_done' } };
+      if (req.customerRating !== 0) return { status: 200, body: { ok: false, reason: 'already_rated' } };
+      if (req.assignedCaptain <= 0) {
+        return { status: 200, body: { ok: false, reason: 'no_captain' } };
+      }
+      req.customerRating = stars;
+      req.customerRatingComment = typeof body.comment === 'string' ? body.comment : '';
+      const cust = logic.upsertCustomer(state, req.customerPhone, req.customerName);
+      if (cust) {
+        cust.ratingSum += stars;
+        cust.ratingCount += 1;
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          req,
+          customer: cust ? logic.publicCustomer(cust) : null,
+        },
+      };
+    }
+
+    // ---- v2.5: register / update a customer (Adam 2026-11-29
+    // 13:51) — the customer uploads a CLEAR personal (face) photo
+    // at registration, mandatory like the captain's. One phone =
+    // one record: a re-registration merges (ratings kept, newer
+    // name wins, photo marker never erased by an empty one). The
+    // photo BYTES travel separately via /api/idphoto kind
+    // "customer" — facePhotoUri in the record is always "" on the
+    // server (publicCustomer strips it, like the captain photos).
+    case 'registerCustomer': {
+      const c = logic.normalizeCustomer(body.customer || {});
+      if (!c.phone) return { status: 400, body: { error: 'invalid_customer' } };
+      const kept = logic.upsertCustomer(state, c.phone, c.name);
+      if (!kept) return { status: 400, body: { error: 'invalid_customer' } };
+      if (c.name && c.name.length > 0) kept.name = c.name;
+      return { status: 200, body: { ok: true, customer: logic.publicCustomer(kept) } };
     }
 
     case 'cancel': {
