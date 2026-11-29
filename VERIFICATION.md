@@ -5,9 +5,65 @@ section added 2026-11-29 ~13:33 EET, chat add-on + 15-min
 retention 2026-11-29 ~13:40 EET; v2.5 section added 2026-11-29
 ~12:10 EET; v2.5.1 section added 2026-11-29 ~14:55 EET;
 v2.5.2 section added 2026-11-29 ~15:15 EET; v2.5.3 section
-added 2026-11-29 ~16:45 EET). Run by
+added 2026-11-29 ~16:45 EET; v2.5.4 section added 2026-11-29
+~17:35 EET). Run by
 the server agent (no Vercel account, no Upstash instance, no
 deploy from here).
+
+## v2.5.4 result: 368 passed, 0 failed (287 local + 70 crypto + 11 Upstash-path)
+
+New v2.5.4 checks (+63 over the v2.5.3 baseline of 305 — photo
+split + earnings + surcharge):
+
+- **Photo split — HTTP (face delete now 400 + capprofile):**
+  face delete → 400 `invalid_kind` (verification record);
+  face intact + captain stays available after the refused
+  delete; capprofile upload / GET / separation from face+ID /
+  delete (idempotent) / delete keeps available / re-upload;
+  approve + setAvailable never need a profile photo.
+- **Monthly earnings — pure + HTTP:** recordEarning appends
+  once (dedupe by requestId) / ignores cancelled / waiting /
+  no-captain / free trips; prune 60 days; syncEarnings backfill
+  + prune; `save(done)` records one entry (fare + captain +
+  time), re-save no duplicate, cancelled none, 61-day-old
+  pruned, 30-day-old kept.
+- **Return-fee surcharge — pure (+12, `test/local-test.cjs`):**
+  `normalizeReq` defaults (`basePrice` = price, surcharge
+  fields 0/false); `hasNearCaptain` true for a near captain
+  even when he rejected / is busy; false for far-only, no-GPS,
+  suspended, expired, offline captains and no-GPS requests;
+  (a) far-only captains → clock stamps, no offer before 5:00,
+  offer at 5:00, price unchanged; (b) zero eligible captains
+  (none at all / suspended-only) → never, however long; (c)
+  near captain rejected → no surcharge, clock 0; near goes
+  offline → clock starts → offer after 5 min; near appears
+  mid-wait → clock resets; no-GPS request → no offer, clock
+  stays 0; done/cancelled → never, clock cleared.
+- **Return-fee surcharge — HTTP (+29):** create → offered;
+  `noNearSince` 6 min in the past → offer appears on the next
+  tick, price unchanged; `acceptSurcharge` default 20 → price
+  30+20=50, `basePrice` 30 kept, re-offered at once; second
+  accept → `not_offered`; `declineSurcharge` → price kept,
+  `surchargeDeclined`, never re-offered; negotiated 15 → price
+  45; invalid amounts (0 / -5 / "abc") → `invalid_surcharge`
+  and the offer survives; final accept → 50; `save(done)` on
+  the surcharge trip records earnings fare **50** (the FINAL
+  price). NOTE: two failures during development were test
+  setup, not server bugs — captain #2 in the harness has GPS
+  1.47 km from the usual pickup, so he IS near and rightly
+  resets the clock (the surcharge HTTP pickup was moved to
+  (29.0, 30.0), far from every captain with GPS); and the tick
+  stamped `noNearSince` for a no-GPS request (now guarded).
+
+Files changed for v2.5.4: `lib/logic.js` (surcharge constants +
+`noNearSince` + `eligibleCaptains` / `hasNearCaptain` /
+`shouldOfferSurcharge` + tick pass; earnings record/sync/prune;
+capprofile key prefix), `api/action.js` (`acceptSurcharge` /
+`declineSurcharge`; `save` records earnings), `api/idphoto.js`
+(kind `"capprofile"`; face delete now 400 like `"id"`; removed
+the v2.5.3 face-delete-forces-offline `withState` block),
+`test/local-test.cjs`, `package.json` 2.5.4.
+**Deploy together with the v2.5.5 app.**
 
 ## v2.5.3 result: 305 passed, 0 failed (224 local + 70 crypto + 11 Upstash-path)
 

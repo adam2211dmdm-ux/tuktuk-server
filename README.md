@@ -1,10 +1,58 @@
-# TukTuk Borg El Arab — v2.5.3 Online Server
+# TukTuk Borg El Arab — v2.5.4 Online Server
 
 Online (v2) backend for the TukTuk Borg El Arab app (Egypt, Arabic RTL,
 cash-only rides). Replaces the v1 on-phone backend (`LocalBackend`) with
 one shared state that every phone polls, so a customer on one phone and
 a captain on another phone see the same queue, offers and trips in real
 time (well — poll time; see Honest limits).
+
+## v2.5.4 (2026-11-29) — photo split + monthly earnings + return fee (Adam 17:08 / 17:15 / 17:22)
+
+- **Photo split — CORRECTION (17:08, supersedes v2.5.3's face
+  rules): "الصورة الي هيرفعها مع البطاقه ملهاش علاقه بصورة
+  البروفايل".** The verification photo (kind `"face"`,
+  `tuktuk:v1:face:<id>`) is now a verification record like the
+  ID photo: its delete is **400 `invalid_kind` FOREVER** (the
+  v2.5.3 "face delete forces offline" block is REMOVED — the
+  `withState` import with it). The NEW kind `"capprofile"`
+  (`tuktuk:v1:capprofile:<id>`) is the separate, optional
+  PROFILE photo: upload + delete allowed, never touches
+  availability or approval. Approve / setAvailable gates stay
+  on ID + verification face only (the profile photo is never
+  required). `publicCaptain` strips `profilePhotoUri` too.
+- **Monthly earnings (17:15):** `state.earnings` — one entry per
+  COMPLETED trip (`{requestId, captainId, number, fare,
+  completedAt}`), recorded by `recordEarning` on `save(done)`
+  (idempotent by requestId; cancelled never recorded) and
+  backfilled + pruned to 60 days by `syncEarnings` in every
+  `tick()` (prune AFTER backfill, so an old entry is never
+  re-added). No ready-made monthly total is stored — the app
+  sums the current calendar month from `completedAt`.
+- **Return fee (17:22, gate corrected 17:23 + 17:25 FINAL):**
+  `SURCHARGE_WAIT_MS = 5 min`, `RETURN_FEE = 20`, `NEAR_KM = 3`.
+  `tick()` tracks CONTINUOUS absence of a near captain via
+  `noNearSince` (stamped when none is near, reset to 0 whenever
+  one exists; a request without GPS never starts the clock) and
+  sets `surchargeOffered` (+ `surchargeAt`) only after 5
+  continuous minutes with no near captain AND at least one
+  offer-eligible captain (zero eligible → never). "Near captain
+  exists" (`hasNearCaptain`) = approved + available + not
+  suspended + subscription not expired + GPS within 3 km —
+  REJECTION OR BUSYNESS DOES NOT CANCEL HIS EXISTENCE.
+  `eligibleCaptains` is the shared assignNext filter (used by
+  `assignNext` and by the gate's non-empty check). New actions:
+  `acceptSurcharge` (`{requestId, surcharge?}` — default 20, or
+  a negotiated amount; sets `surcharge`, `price = basePrice +
+  surcharge`, clears `rejectedBy`, re-offers at once; without an
+  offer → 200 `{ok:false, reason:"not_offered"}`; bad amount →
+  `invalid_surcharge`) and `declineSurcharge` (sets
+  `surchargeDeclined` — the offer never reappears). `basePrice`
+  is the original fare (defaults to `price` for old requests);
+  the FINAL price is what earnings record.
+  Tests: `npm test` **368/368** (local 287 + crypto 70 +
+  upstash-path 11), +41 surcharge checks (12 pure + 29 HTTP).
+  **Deploy together with the v2.5.5 app** — the v2.5.3 server
+  knows no `capprofile`, no `earnings`, no surcharge.
 
 ## v2.5.3 (2026-11-29) — photo gates: captain everything mandatory, customer optional (Adam 16:26, FINAL RULE)
 
@@ -670,4 +718,3 @@ act '{"action":"cancel","requestId":"req-1","by":"customer","reason":"test"}'
   store + stubbed Upstash). After deploy, run the Step 5 smoke test
   and confirm `/api/state` decrypts to the 5 default zones before
   shipping the v2.3 app.
-
