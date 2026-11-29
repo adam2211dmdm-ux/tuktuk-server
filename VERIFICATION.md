@@ -3,8 +3,35 @@
 Date: 2026-11-28 (v2.3 section added 2026-11-28 ~23:11 EET; v2.4
 section added 2026-11-29 ~13:33 EET, chat add-on + 15-min
 retention 2026-11-29 ~13:40 EET; v2.5 section added 2026-11-29
-~12:10 EET). Run by the server agent (no Vercel account, no
-Upstash instance, no deploy from here).
+~12:10 EET; v2.5.1 section added 2026-11-29 ~14:55 EET). Run by
+the server agent (no Vercel account, no Upstash instance, no
+deploy from here).
+
+## v2.5.1 result: 286 passed, 0 failed (207 local + 68 crypto + 11 Upstash-path)
+
+New v2.5.1 checks (+9 over the v2.5 baseline of 277, all in
+`test/local-test.cjs`, live-HTTP block after the v2.5 customer
+photo block):
+
+- **Customer photo delete — HTTP (+9):** POST
+  `{customerPhone, kind:"customer", delete:true}` ok,
+  `deleted: 1`; GET customer after delete → 404; delete again
+  ok, `deleted: 0` (idempotent); delete with kind `"id"` →
+  400 `invalid_kind`; delete with kind `"face"` → 400
+  `invalid_kind`; the captain ID photo AND face photo under
+  the same id are intact after the refused deletes; re-upload
+  after delete ok and GET returns the data (change-photo flow).
+
+Files changed for v2.5.1: `api/idphoto.js` ONLY (POST
+`delete:true` branch — customer kind only, `redis.del` on the
+`custface` key, `{ok:true, deleted:0|1}`; no `lib/logic.js`
+change — `normalizeCustomer` / `dedupeCustomers` already treat
+an empty photo as "no photo"), `test/local-test.cjs` (9 new
+checks), `package.json` (2.5.1). **Deploy note:** a v2.5.1 app
+deleting a photo against the v2.5 server gets a 400
+(`invalid_photo` — no `data` field) and the old photo stays
+on the captain's phone until this server is deployed, so
+server + app go live together.
 
 ## v2.5 result: 277 passed, 0 failed (198 local + 68 crypto + 11 Upstash-path)
 
