@@ -276,6 +276,153 @@ function logicTests() {
   check('normalizeCaptain: trialEndsAt/subscribedUntil default to 0',
     logic.normalizeCaptain({ id: 'x' }).trialEndsAt === 0 &&
     logic.normalizeCaptain({ id: 'x' }).subscribedUntil === 0);
+
+  // ---- v2.4 pure logic: clear personal (face) photo field ----
+  check('normalizeCaptain: facePhotoUri kept',
+    logic.normalizeCaptain({ id: 'x', facePhotoUri: 'face://f' }).facePhotoUri === 'face://f' &&
+    logic.normalizeCaptain({ id: 'x' }).facePhotoUri === '');
+  check('publicCaptain: facePhotoUri AND idPhotoUri stripped to ""',
+    (() => {
+      const p = logic.publicCaptain({ id: 'x', idPhotoUri: 'id://i', facePhotoUri: 'face://f' });
+      return p.idPhotoUri === '' && p.facePhotoUri === '';
+    })());
+  check('dedupe merge: newer record face photo wins',
+    (() => {
+      const st = logic.normalizeState({ captains: [
+        { id: 'c1', name: 'A', phone: '01001112222', facePhotoUri: 'face://old', createdAt: 100 },
+        { id: 'c2', name: 'A', phone: '0100 111 2222', facePhotoUri: 'face://new', createdAt: 200 },
+      ] });
+      return st.captains.length === 1 && st.captains[0].facePhotoUri === 'face://new';
+    })());
+  check('dedupe merge: newer dropped record face photo copied to kept approved record',
+    (() => {
+      const st = logic.normalizeState({ captains: [
+        { id: 'c1', name: 'A', phone: '01001112222', status: 'approved', number: 3, createdAt: 100 },
+        { id: 'c2', name: 'A', phone: '0100 111 2222', status: 'pending', facePhotoUri: 'face://new', createdAt: 200 },
+      ] });
+      return st.captains.length === 1 && st.captains[0].id === 'c1'
+        && st.captains[0].facePhotoUri === 'face://new';
+    })());
+
+  // ---- v2.4 pure logic: trip chat ----
+  check('normalizeReq: messages default to []',
+    logic.normalizeReq({ id: 'x' }).messages.length === 0);
+  check('normalizeReq: messages kept + malformed dropped + capped at 50',
+    (() => {
+      const msgs = [];
+      for (let i = 0; i < 55; i++) msgs.push({ from: 'customer', text: 'm' + i, at: i });
+      msgs.push({ from: 'admin', text: 'no', at: 99 });
+      msgs.push({ from: 'captain', text: '   ', at: 100 });
+      const n = logic.normalizeReq({ id: 'x', messages: msgs });
+      return n.messages.length === 50 && n.messages[0].text === 'm5' && n.messages[49].text === 'm54';
+    })());
+  check('appendChatMessage: customer + captain append in order',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'accepted' });
+      const a = logic.appendChatMessage(r, 'customer', 'أنا عند الباب', 1000);
+      const b = logic.appendChatMessage(r, 'captain', 'جاي لك', 2000);
+      return a.ok && b.ok && r.messages.length === 2
+        && r.messages[0].from === 'customer' && r.messages[1].at === 2000;
+    })());
+  check('appendChatMessage: trims the text',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'accepted' });
+      logic.appendChatMessage(r, 'customer', '  تمام  ', 1);
+      return r.messages[0].text === 'تمام';
+    })());
+  check('appendChatMessage: empty/blank rejected',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'accepted' });
+      return !logic.appendChatMessage(r, 'customer', '', 1).ok
+        && !logic.appendChatMessage(r, 'customer', '   ', 1).ok
+        && r.messages.length === 0;
+    })());
+  check('appendChatMessage: 201 chars rejected, 200 accepted',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'accepted' });
+      const tooLong = logic.appendChatMessage(r, 'customer', 'x'.repeat(201), 1);
+      const max = logic.appendChatMessage(r, 'customer', 'y'.repeat(200), 2);
+      return !tooLong.ok && tooLong.error === 'invalid_message'
+        && max.ok && r.messages.length === 1;
+    })());
+  check('appendChatMessage: bad sender rejected',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'accepted' });
+      return logic.appendChatMessage(r, 'admin', 'hi', 1).error === 'invalid_sender';
+    })());
+  check('appendChatMessage: offered request rejected (not_accepted)',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'offered' });
+      return logic.appendChatMessage(r, 'customer', 'hi', 1).error === 'not_accepted';
+    })());
+  check('appendChatMessage: done request rejected',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'done' });
+      return logic.appendChatMessage(r, 'customer', 'hi', 1).error === 'not_accepted';
+    })());
+  check('appendChatMessage: unknown request -> not_found',
+    logic.appendChatMessage(null, 'customer', 'hi', 1).error === 'not_found');
+  check('appendChatMessage: keeps only the last 50',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', status: 'accepted' });
+      for (let i = 1; i <= 55; i++) logic.appendChatMessage(r, 'customer', 'm' + i, i);
+      return r.messages.length === 50 && r.messages[0].text === 'm6' && r.messages[49].text === 'm55';
+    })());
+  check('normalizeReq: endedAt kept (defaults to 0)',
+    logic.normalizeReq({ id: 'x' }).endedAt === 0
+      && logic.normalizeReq({ id: 'x', endedAt: 12345 }).endedAt === 12345);
+  check('tick: messages of a trip ended >15min ago are wiped',
+    (() => {
+      const now = Date.now();
+      const st = logic.normalizeState({ requests: [
+        { id: 'a', status: 'done', endedAt: now - 16 * 60 * 1000,
+          messages: [{ from: 'customer', text: 'hi', at: 1 }] },
+      ] });
+      logic.tick(st, now);
+      return st.requests[0].messages.length === 0;
+    })());
+  check('tick: messages of a trip ended <15min ago are kept',
+    (() => {
+      const now = Date.now();
+      const st = logic.normalizeState({ requests: [
+        { id: 'a', status: 'done', endedAt: now - 5 * 60 * 1000,
+          messages: [{ from: 'customer', text: 'hi', at: 1 }] },
+        { id: 'b', status: 'cancelled', endedAt: now - 14 * 60 * 1000,
+          messages: [{ from: 'captain', text: 'ok', at: 2 }] },
+      ] });
+      logic.tick(st, now);
+      return st.requests[0].messages.length === 1 && st.requests[1].messages.length === 1;
+    })());
+  check('tick: messages of a LIVE (accepted) trip are never wiped',
+    (() => {
+      const now = Date.now();
+      const st = logic.normalizeState({ requests: [
+        { id: 'a', status: 'accepted',
+          messages: [{ from: 'customer', text: 'hi', at: 1 }] },
+      ] });
+      logic.tick(st, now);
+      return st.requests[0].messages.length === 1;
+    })());
+  check('tick: a finished trip without endedAt gets stamped (messages kept that tick)',
+    (() => {
+      const now = Date.now();
+      const st = logic.normalizeState({ requests: [
+        { id: 'a', status: 'done',
+          messages: [{ from: 'customer', text: 'hi', at: 1 }] },
+      ] });
+      logic.tick(st, now);
+      return st.requests[0].endedAt === now && st.requests[0].messages.length === 1;
+    })());
+  check('tick: a finished trip stamped 16min ago on the NEXT tick is wiped',
+    (() => {
+      const now = Date.now();
+      const st = logic.normalizeState({ requests: [
+        { id: 'a', status: 'done', endedAt: now - 16 * 60 * 1000,
+          messages: [{ from: 'customer', text: 'hi', at: 1 }] },
+      ] });
+      logic.tick(st, now);
+      return st.requests[0].messages.length === 0 && st.requests[0].endedAt === now - 16 * 60 * 1000;
+    })());
 }
 
 // ---------------- (B) live HTTP ----------------
@@ -447,6 +594,78 @@ async function httpTests() {
   r = await action({ action: 'rate', requestId: 'req-2', stars: 9 });
   check('rate invalid stars -> ok:false invalid_stars', r.data.ok === false && r.data.reason === 'invalid_stars', r.data);
 
+  // --- v2.4 trip chat: messages inside the request, via the envelope ---
+  const reqChat = {
+    id: 'req-chat', customerName: 'Omar', customerPhone: '01001110000',
+    pickup: 'بيتي', pickupLat: 30.0, pickupLng: 31.0,
+    destination: 'المحطة', price: 45, payment: 'cash', status: 'waiting', createdAt: Date.now(),
+  };
+  r = await action({ action: 'create', req: reqChat });
+  check('create req-chat offered', r.data.req.status === 'offered', r.data.req);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'customer', text: 'أنا عند الباب' });
+  check('chat on an offered request -> 400 not_accepted', r.status === 400 && r.data.error === 'not_accepted', r.data);
+  st = await getState();
+  cur = reqById(st, 'req-chat');
+  await action({ action: 'save', req: { ...cur, status: 'accepted' } });
+  r = await action({ action: 'chat', requestId: 'no-such-req', from: 'customer', text: 'hi' });
+  check('chat on an unknown request -> 404 not_found', r.status === 404 && r.data.error === 'not_found', r.data);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'customer', text: '' });
+  check('chat empty text -> 400 invalid_message', r.status === 400 && r.data.error === 'invalid_message', r.data);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'customer', text: '   ' });
+  check('chat blank text -> 400 invalid_message', r.status === 400 && r.data.error === 'invalid_message', r.data);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'customer', text: 'x'.repeat(201) });
+  check('chat 201 chars -> 400 invalid_message', r.status === 400 && r.data.error === 'invalid_message', r.data);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'admin', text: 'hi' });
+  check('chat bad sender -> 400 invalid_sender', r.status === 400 && r.data.error === 'invalid_sender', r.data);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'customer', text: 'أنا عند الباب' });
+  check('chat customer ok', r.status === 200 && r.data.ok === true && r.data.message.from === 'customer' && r.data.message.text === 'أنا عند الباب', r.data);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'captain', text: '  جاي لك في 5 دقايق  ' });
+  check('chat captain ok (trimmed)', r.status === 200 && r.data.message.text === 'جاي لك في 5 دقايق', r.data);
+  st = await getState();
+  cur = reqById(st, 'req-chat');
+  check('chat: both messages ride in /api/state, in order',
+    cur.messages.length === 2 && cur.messages[0].from === 'customer' && cur.messages[1].from === 'captain', cur.messages);
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'customer', text: 'y'.repeat(200) });
+  check('chat exactly 200 chars accepted', r.status === 200 && r.data.ok === true, r.data);
+  // Trip over -> no more chat.
+  st = await getState();
+  cur = reqById(st, 'req-chat');
+  await action({ action: 'save', req: { ...cur, status: 'done' } });
+  r = await action({ action: 'chat', requestId: 'req-chat', from: 'customer', text: 'bye' });
+  check('chat after done -> 400 not_accepted', r.status === 400 && r.data.error === 'not_accepted', r.data);
+  st = await getState();
+  check('chat: messages survive the done save (history kept)',
+    reqById(st, 'req-chat').messages.length === 3, reqById(st, 'req-chat').messages);
+  check('chat: ending the trip stamps endedAt',
+    reqById(st, 'req-chat').endedAt > 0, reqById(st, 'req-chat'));
+
+  // --- v2.4 refinement: 15-minute chat retention after the trip ends ---
+  st = await getState();
+  cur = reqById(st, 'req-chat');
+  await action({ action: 'save', req: { ...cur, endedAt: Date.now() - 5 * 60 * 1000 } });
+  st = await getState();
+  check('chat: messages kept 5min after the trip ended',
+    reqById(st, 'req-chat').messages.length === 3, reqById(st, 'req-chat').messages);
+  st = await getState();
+  cur = reqById(st, 'req-chat');
+  await action({ action: 'save', req: { ...cur, endedAt: Date.now() - 16 * 60 * 1000 } });
+  st = await getState(); // lazy tick wipes them
+  check('chat: messages wiped >15min after the trip ended (tick)',
+    reqById(st, 'req-chat').messages.length === 0, reqById(st, 'req-chat').messages);
+  // Cancel stamps endedAt too.
+  const reqCx = {
+    id: 'req-chat-cancel', customerName: 'Laila', customerPhone: '01002223333',
+    pickup: 'بيتي', pickupLat: 30.0, pickupLng: 31.0,
+    destination: 'السوق', price: 30, payment: 'cash', status: 'waiting', createdAt: Date.now(),
+  };
+  r = await action({ action: 'create', req: reqCx });
+  check('create req-chat-cancel offered', r.data.req.status === 'offered', r.data.req);
+  r = await action({ action: 'cancel', requestId: 'req-chat-cancel', by: 'customer', reason: 'test' });
+  check('cancel req-chat-cancel ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  check('cancel stamps endedAt (chat retention starts at cancel)',
+    reqById(st, 'req-chat-cancel').endedAt > 0, reqById(st, 'req-chat-cancel'));
+
   // --- delete frees the number; approve grants smallest free ---
   r = await action({ action: 'delete', captainId: 'cap-c', adminHash: WRONG_HASH });
   check('delete wrong hash -> 401', r.status === 401, r.status);
@@ -545,6 +764,27 @@ async function httpTests() {
   // Photo still intact after the rejected uploads.
   r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
   check('idphoto intact after rejected uploads', r.status === 200 && r.data.data === tinyJpeg, r.status);
+
+  // --- v2.4 face photo: same endpoint, separate key, kind "face" ---
+  const faceJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x09, 0x08, 0x07]).toString('base64');
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
+  check('idphoto GET face before upload -> 404', r.status === 404, r.status);
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: faceJpeg, kind: 'face' });
+  check('idphoto face upload ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
+  check('idphoto GET face returns face data', r.status === 200 && r.data.data === faceJpeg, r.data);
+  // Separation: the ID photo is untouched by the face upload.
+  r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
+  check('idphoto GET id still returns ID photo after face upload', r.status === 200 && r.data.data === tinyJpeg, r.status);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + WRONG_HASH);
+  check('idphoto GET face wrong hash -> 401', r.status === 401, r.status);
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: tinyJpeg, kind: 'bogus' });
+  check('idphoto bad kind -> 400 invalid_kind', r.status === 400 && r.data.error === 'invalid_kind', r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=bogus&adminHash=' + ADMIN);
+  check('idphoto GET bad kind -> 400 invalid_kind', r.status === 400 && r.data.error === 'invalid_kind', r.data);
+  // The state strips the face-photo field too.
+  st = await getState();
+  check('state strips facePhotoUri to ""', st.captains.every((c) => c.facePhotoUri === ''), st.captains);
 
   // --- payment validation ---
   r = await action({ action: 'create', req: { id: 'req-bad-pay', customerName: 'X', pickup: 'a', destination: 'b', price: 10, payment: 'visa', status: 'waiting', createdAt: Date.now() } });
