@@ -1,10 +1,63 @@
-# TukTuk Borg El Arab — v2.3 Online Server
+# TukTuk Borg El Arab — v2.4 Online Server
 
 Online (v2) backend for the TukTuk Borg El Arab app (Egypt, Arabic RTL,
 cash-only rides). Replaces the v1 on-phone backend (`LocalBackend`) with
 one shared state that every phone polls, so a customer on one phone and
 a captain on another phone see the same queue, offers and trips in real
 time (well — poll time; see Honest limits).
+
+## v2.4 (2026-11-29) — face photo on the same idphoto endpoint
+
+- **Face photo (Adam 2026-11-29 13:23):** `POST /api/idphoto`
+  accepts an optional `kind` in the enveloped body — `"face"`
+  stores the photo under `tuktuk:v1:face:<captainId>`
+  (`FACE_KEY_PREFIX`), `"id"` or missing stores under
+  `tuktuk:v1:photo:<captainId>` as before. `GET /api/idphoto`
+  accepts `?kind=face` (default `id`). The two photos live in
+  separate keys so one can never overwrite the other; an unknown
+  kind is `400 invalid_kind` on both verbs.
+- **Captain record:** `normalizeCaptain` keeps `facePhotoUri`
+  (local Uri offline, `""` online); `publicCaptain` strips it to
+  `""` together with `idPhotoUri` — photos are never in the state
+  and are fetched separately by the admin panel. The dedupe merge
+  carries the face photo the same way as the ID photo (the newer
+  record's photo wins; a newer dropped record's photo is copied
+  onto the kept approved record).
+- **Cutover:** the v2.3 server has no `kind` handling — a v2.4
+  app talking to a v2.3 server would upload face photos into the
+  ID-photo key. **Server + app must go live together.**
+  `package.json` version 2.4.0. Tests: `npm test` 246/246
+  (local 167 + crypto 68 + upstash-path 11), +48 new v2.4 checks
+  (12 face photo + 24 chat + 12 15-min retention).
+
+## v2.4 add-on (2026-11-29 13:32 + refinements 13:36) — trip chat
+
+- **Chat (`POST /api/action`, `action:"chat"`,
+  `{ requestId, from:"customer"|"captain", text }`):** appends
+  one message to the request's `messages` array
+  (`[{from, text, at}]`, server time). Messages ride inside the
+  request in `/api/state`, so both phones see them on the next
+  5 s poll; the body travels inside the same AES+HMAC envelope
+  as every other action. Only an `accepted` request takes chat
+  (`400 not_accepted` otherwise); unknown request → `404
+  not_found`; bad sender → `400 invalid_sender`; empty/blank or
+  >200-char text → `400 invalid_message` (rejected, not
+  truncated); exactly 200 chars is accepted. Only the last 50
+  messages are kept per request (`CHAT_MAX_COUNT`).
+- **Auto-delete after 15 minutes (Adam 2026-11-29 13:36):**
+  `endedAt` (ms epoch, 0 = live) is stamped when the trip ends
+  — the `cancel` action sets it, `save` to `done`/`cancelled`
+  sets it once (a re-save never restarts the 15 minutes), and
+  `tick()` stamps a finished request that lacks it. `tick()`
+  wipes `messages` once `now > endedAt + 15min`
+  (`CHAT_RETENTION_MS`) — no copy survives in the state (the
+  trip history never carries messages). Live requests are never
+  touched. The app purges its local store the same way
+  (`LocalBackend` load/tick + `RemoteBackend.refreshNow`).
+- **Cutover:** a v2.3 server has no `chat` action — a v2.4 app
+  talking to it gets `400 unknown_action` on every send (the
+  chat card would show nothing new). **Server + app must go
+  live together** (same cutover as the face photo).
 
 - Plain Node.js serverless functions, **zero dependencies** (global
   `fetch` only; Upstash is plain REST, no SDK needed).
@@ -134,8 +187,8 @@ instead (the client shows a message, it is not an error).
 | `/api/health` | GET | — | `200 { "ok": true, "mode": "upstash", "redis": "ok", "time": <ms> }` when Redis answers the PING; `200 { "ok": false, "mode": "upstash_error", "redis": "error", "redisError": "<code>", "time": <ms> }` when the env vars are set but Redis is unreachable (see "Diagnosing a 500" below); `200 { "ok": true, "mode": "memory", ... }` with no Upstash env vars. Health **actually PINGs Redis** — the old version reported `mode:"upstash"` from env vars alone, which hid a dead token/URL while every real endpoint 500'd (incident 2026-11-28). **Plain, never enveloped.** |
 | `/api/state` | GET | — | `200` **ENVELOPE** of `{ "ok": true, "state": {...}, "serverTime": <ms> }` — runs `tick()` first (lazy tick). In this response every captain's `idPhotoUri` is `""` (photos are fetched separately). Env vars missing → `503 {"ok":false,"error":"encryption_not_configured"}` (plain). |
 | `/api/action` | POST | **ENVELOPE** of `{ "action": "...", ... }` (see below) | `200` **ENVELOPE** of `{ "ok": true, ... }` per action. Plain body → `400 bad_envelope`; bad HMAC → `401 bad_signature`; env vars missing → `503 encryption_not_configured`. |
-| `/api/idphoto` | POST | **ENVELOPE** of `{ "captainId": "...", "data": "<base64 JPEG>" }` | `200` **ENVELOPE** of `{ "ok": true }` — `400` (enveloped) if too big / not a JPEG |
-| `/api/idphoto?id=...&adminHash=...` | GET | adminHash required (plain query params) | `200` **ENVELOPE** of `{ "ok": true, "data": "<base64 JPEG>" }` — `401` (enveloped) wrong/missing hash, `404` (enveloped) no photo |
+| `/api/idphoto` | POST | **ENVELOPE** of `{ "captainId": "...", "data": "<base64 JPEG>", "kind": "id" \| "face" }` — kind `"face"` (v2.4) stores under `tuktuk:v1:face:<captainId>`, `"id"`/missing under `tuktuk:v1:photo:<captainId>` | `200` **ENVELOPE** of `{ "ok": true }` — `400` (enveloped) if too big / not a JPEG / `invalid_kind` |
+| `/api/idphoto?id=...&kind=face&adminHash=...` | GET | adminHash required (plain query params); `kind=face` (v2.4) fetches the face photo, `kind=id`/missing the ID photo | `200` **ENVELOPE** of `{ "ok": true, "data": "<base64 JPEG>" }` — `401` (enveloped) wrong/missing hash, `404` (enveloped) no photo for that captain+kind, `400` (enveloped) `invalid_kind` |
 
 ### State shape (the single Redis key `tuktuk:v1:state`)
 
@@ -200,10 +253,10 @@ reason, details, createdAt, status (new|warned|suspended|resolved)`.
 | Action | Body (besides `action`) | Response / rules |
 |---|---|---|
 | `create` | `{ req: {<full Req JSON, client-generated UUID id>} }` | Runs `assignNext`, returns `{ ok: true, req }`. **Idempotent:** if the id already exists the existing request is returned, no duplicate. |
-| `save` | `{ req: {...} }` | Upserts the request as-is (accept / counter / done mutations), returns `{ ok: true, req }`. |
+| `save` | `{ req: {...} }` | Upserts the request as-is (accept / counter / done mutations), returns `{ ok: true, req }`. **v2.4:** saving to `done`/`cancelled` stamps `endedAt` once (kept if already set); a live status clears it — the 15-minute chat retention starts at the end. |
 | `assignNext` | `{ id }` | Manual re-offer: clears `rejectedBy`, starts a fresh round, returns `{ ok: true, req }`. `400 not_offerable` unless the request is `waiting`/`offered`; `404` if unknown. |
 | `rate` | `{ requestId, stars, comment }` | Only if the request is `done`, `rating == 0`, `assignedCaptain > 0`, stars 1–5. Sets the rating and adds to the captain's `ratingSum`/`ratingCount`. Returns `{ ok: true, req }` or `{ ok: false, reason: "not_done" \| "already_rated" \| "no_captain" \| "invalid_stars" }`. `404` if the request is unknown. |
-| `cancel` | `{ requestId, by, reason }` | Only if status is `waiting`/`offered`/`countered`/`accepted`. Sets `cancelled`, `assignedCaptain 0`, `retryAt 0` — a cancelled request is never re-offered. Returns `{ ok: true, req }` or `{ ok: false, reason: "not_cancellable" }`. `404` if unknown. |
+| `cancel` | `{ requestId, by, reason }` | Only if status is `waiting`/`offered`/`countered`/`accepted`. Sets `cancelled`, `assignedCaptain 0`, `retryAt 0` — a cancelled request is never re-offered. **v2.4:** stamps `endedAt = now` (the 15-minute chat retention starts at cancel). Returns `{ ok: true, req }` or `{ ok: false, reason: "not_cancellable" }`. `404` if unknown. |
 | `setLocation` | `{ number, lat, lng }` | Updates the captain's `lat`/`lng`/`locUpdatedAt`. `{ ok: true }`. `404` if the number is unknown. |
 | `register` | `{ captain: {...client id, number 0, status pending} }` | **One phone = one record.** Phones are normalised (spaces/dashes stripped, `+20`→`0`, `20xxxxxxxxxxxx`→`0...`): a re-registration with the same phone merges into the existing record (approved > pending > rejected, then newest; ratings merged) and returns it — if an approved record exists it is returned as-is and **no new number** is issued. Returns `{ ok: true, id, captain }`. |
 | `approve` | `{ captainId, adminHash }` | Admin only (`401` otherwise). Pending only (`400 not_pending`). Grants the **smallest free number** (1, 2, 3…; a deleted captain's number is reused), status `approved`, `available true`. **v2.3: starts the 7-day free trial** — sets `trialEndsAt = now + 7 days`. Returns `{ ok: true, number, trialEndsAt }`. |
@@ -221,6 +274,7 @@ reason, details, createdAt, status (new|warned|suspended|resolved)`.
 | `setSubscription` | `{ captainId, until, adminHash }` | **v2.3, admin only.** Marks a captain subscribed until `until` (ms epoch, integer ≥ 0; `0` clears it). Bad `until` → `400 invalid_until`; unknown captain → `404`. Returns `{ ok: true, captain, status }` where `status` is `trial` / `subscribed` / `expired`. |
 | `setSubscriptionPrice` | `{ price, adminHash }` | **v2.3, admin only.** Sets the monthly subscription price in EGP (integer ≥ 0; `0` = not set). Bad price → `400 invalid_price`. Returns `{ ok: true, subscriptionPrice }`. |
 | `arrived` | `{ id }` | **v2.3.** The captain arrived at the pickup: sets `arrivedAt` to the **server** time. Only when the request is `accepted` (`400 not_accepted` otherwise); unknown request → `404`. Returns `{ ok: true, req }`. |
+| `chat` | `{ requestId, from, text }` | **v2.4.** Appends one chat message to an `accepted` request (`messages: [{from, text, at}]`, server time; 200 chars max, last 50 kept). Unknown request → `404 not_found`; not accepted → `400 not_accepted`; bad sender → `400 invalid_sender`; empty/blank or >200 chars → `400 invalid_message`. Returns `{ ok: true, req, message }`. |
 
 ### Queue logic (ported faithfully from v1 `LocalBackend`)
 
@@ -240,6 +294,10 @@ reason, details, createdAt, status (new|warned|suspended|resolved)`.
   A `waiting` request whose `retryAt` has passed → `rejectedBy`
   cleared, offered again from the top (new round). This also picks up
   a captain approved *after* the request was created.
+- `tick()` **v2.4 chat retention:** a finished request (`done` /
+  `cancelled`) without `endedAt` gets stamped `now`; once `now >
+  endedAt + 15 min` its `messages` are wiped. Live requests are
+  never touched.
 - `nextCaptainNumber` = smallest positive integer not used by any
   captain that still exists (deleted captains free their number).
 
@@ -516,4 +574,3 @@ act '{"action":"cancel","requestId":"req-1","by":"customer","reason":"test"}'
   store + stubbed Upstash). After deploy, run the Step 5 smoke test
   and confirm `/api/state` decrypts to the 5 default zones before
   shipping the v2.3 app.
-

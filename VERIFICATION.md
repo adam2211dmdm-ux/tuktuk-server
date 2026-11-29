@@ -1,7 +1,62 @@
 # VERIFICATION.md — TukTuk v2 online server
 
-Date: 2026-11-28 (v2.3 section added 2026-11-28 ~23:11 EET). Run by the
-server agent (no Vercel account, no Upstash instance, no deploy from here).
+Date: 2026-11-28 (v2.3 section added 2026-11-28 ~23:11 EET; v2.4
+section added 2026-11-29 ~13:33 EET, chat add-on + 15-min
+retention 2026-11-29 ~13:40 EET). Run by the server agent (no
+Vercel account, no Upstash instance, no deploy from here).
+
+## v2.4 result: 246 passed, 0 failed (167 local + 68 crypto + 11 Upstash-path)
+
+New v2.4 checks (+48 over the v2.3 baseline of 198):
+
+- **Face photo (+12):**
+  - **Logic (`test/local-test.cjs`, `logicTests()`):** `normalizeCaptain`
+    keeps `facePhotoUri` (defaults to `""`); `publicCaptain` strips
+    both `idPhotoUri` and `facePhotoUri` to `""`; dedupe merge — the
+    newer record's face photo wins, and a newer dropped record's face
+    photo is copied onto the kept approved record.
+  - **HTTP (`test/local-test.cjs`, `httpTests()`):** face upload
+    (`kind:"face"`) → 200; GET `?kind=face` returns the face data;
+    GET id after the face upload still returns the ID photo
+    (separation); GET face before upload → 404; GET face with the
+    wrong admin hash → 401; bad kind on POST and on GET →
+    `400 invalid_kind`; the state strips `facePhotoUri` to `""`.
+- **Trip chat (+24, Adam 2026-11-29 13:32):**
+  - **Logic:** `normalizeReq` defaults `messages` to `[]`;
+    messages kept + malformed dropped + capped at 50;
+    `appendChatMessage` appends customer + captain in order,
+    trims text, rejects empty/blank, rejects 201 chars and
+    accepts exactly 200, rejects a bad sender, rejects offered
+    and done requests (`not_accepted`), unknown request →
+    `not_found`, keeps only the last 50.
+  - **HTTP:** chat on an offered request → `400 not_accepted`;
+    unknown request → `404`; empty / blank / 201-char text →
+    `400 invalid_message`; bad sender → `400 invalid_sender`;
+    customer + captain sends ok (captain text trimmed); both
+    messages ride in `/api/state` in order; exactly 200 chars
+    accepted; chat after done → `400 not_accepted`; messages
+    survive the done save.
+- **15-minute chat retention (+12, Adam 2026-11-29 13:36):**
+  - **Logic:** `normalizeReq` keeps `endedAt` (defaults 0);
+    `tick()` wipes messages of a trip ended >15 min ago; keeps
+    messages of a trip ended <15 min ago (done 5 min, cancelled
+    14 min); never wipes a live (accepted) trip; stamps `endedAt`
+    on a finished trip that lacks it (messages kept that tick);
+    a trip stamped 16 min ago is wiped on the next tick.
+  - **HTTP:** ending the trip stamps `endedAt`; messages kept
+    5 min after the end; wiped >15 min after the end (lazy tick
+    on `GET /api/state`); `cancel` stamps `endedAt` (retention
+    starts at cancel).
+
+Files changed for v2.4: `lib/logic.js` (`FACE_KEY_PREFIX`,
+`normalizeCaptain`, `publicCaptain`, dedupe merge, export;
+`CHAT_MAX_LEN` / `CHAT_MAX_COUNT` / `CHAT_RETENTION_MS` /
+`CHAT_SENDERS`, `normalizeChatMessage`, `normalizeReq`
+`messages` + `endedAt`, `appendChatMessage`, `tick()` chat
+wipe), `api/action.js` (`chat` action; `save` stamps `endedAt`;
+`cancel` stamps `endedAt`), `api/idphoto.js` (`kind` on POST +
+GET, `photoKey()` helper), `test/local-test.cjs` (48 new
+checks), `package.json` (2.4.0).
 
 ## Test command (v2.3)
 
