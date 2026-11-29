@@ -302,8 +302,16 @@ async function httpTests() {
     r.status === 200 && r.data.state.zones.length === 5, r.data.state && r.data.state.zones);
 
   // --- register + approve a captain (trial starts at approval) ---
+  // v2.5.4: approval needs the ID photo AND the face photo
+  // together, so both go up before the approve.
+  const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]).toString('base64');
+  const faceJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x09]).toString('base64');
   r = await action({ action: 'register', captain: { id: 'cap-z', name: 'Ziad', phone: '01009990000' } });
   check('register captain (encrypted)', r.status === 200 && r.data.ok === true, r.data);
+  r = await encPost('/api/idphoto', { captainId: 'cap-z', data: tinyJpeg });
+  check('captain ID photo upload ok (before approve)', r.status === 200 && r.data.ok === true, r.data);
+  r = await encPost('/api/idphoto', { captainId: 'cap-z', data: faceJpeg, kind: 'face' });
+  check('captain face photo upload ok (before approve)', r.status === 200 && r.data.ok === true, r.data);
   r = await action({ action: 'approve', captainId: 'cap-z', adminHash: ADMIN });
   check('approve captain (encrypted)', r.status === 200 && r.data.number === 1, r.data);
   const trialEndsAt = r.data.trialEndsAt;
@@ -422,7 +430,8 @@ async function httpTests() {
   check('arrived unknown request -> 404', r.status === 404 && r.data.error === 'not_found', r.data);
 
   // --- idphoto over the envelope ---
-  const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]).toString('base64');
+  // (tinyJpeg is defined above — the ID photo went up before
+  // the approve, so this re-uploads the same bytes.)
   r = await encPost('/api/idphoto', { captainId: 'cap-z', data: tinyJpeg });
   check('idphoto upload (encrypted) ok', r.status === 200 && r.data.ok === true, r.data);
   r = await encGet('/api/idphoto?id=cap-z&adminHash=' + ADMIN);

@@ -515,6 +515,18 @@ async function httpTests() {
   r = await post('/api/action', crypto.encryptEnvelope(JSON.stringify({ action: 'nope' })));
   check('unknown action -> 400 (enveloped)', r.status === 400 && decryptResponse(r.data).error === 'unknown_action', r.data);
 
+  // v2.5.4: the two test JPEGs are defined up here (they used to
+  // live in the idphoto section below) because the approve gate
+  // needs photos uploaded BEFORE the first approve.
+  const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x03]).toString('base64');
+  const faceJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x09, 0x08, 0x07]).toString('base64');
+  async function uploadBothPhotos(captainId) {
+    let u = await encPost('/api/idphoto', { captainId, data: tinyJpeg });
+    if (u.status !== 200 || u.data.ok !== true) throw new Error('ID photo upload failed for ' + captainId);
+    u = await encPost('/api/idphoto', { captainId, data: faceJpeg, kind: 'face' });
+    if (u.status !== 200 || u.data.ok !== true) throw new Error('face photo upload failed for ' + captainId);
+  }
+
   // --- register + dedupe by phone ---
   r = await action({ action: 'register', captain: { id: 'cap-a', name: 'Ahmed', phone: '+20 100 111 2222' } });
   check('register Ahmed', r.status === 200 && r.data.ok === true && r.data.id === 'cap-a', r.data);
@@ -547,6 +559,10 @@ async function httpTests() {
     ahmed && ahmed.acceptedRules === false && ahmed.rulesAcceptedAt === 0, ahmed);
 
   // --- approve: smallest free number ---
+  // v2.5.4: approval needs the ID photo AND the face photo
+  // together, so Ahmed's photos go up before his approve (the
+  // gate tests themselves live at the end, on a fresh captain).
+  await uploadBothPhotos(keptAId);
   r = await action({ action: 'approve', captainId: keptAId, adminHash: WRONG_HASH });
   check('approve wrong hash -> 401', r.status === 401, r.status);
   r = await action({ action: 'approve', captainId: keptAId, adminHash: ADMIN });
@@ -573,6 +589,8 @@ async function httpTests() {
   // --- two more captains ---
   await action({ action: 'register', captain: { id: 'cap-b', name: 'Mohamed', phone: '01002223333' } });
   await action({ action: 'register', captain: { id: 'cap-c', name: 'Karim', phone: '01003334444' } });
+  await uploadBothPhotos('cap-b');
+  await uploadBothPhotos('cap-c');
   r = await action({ action: 'approve', captainId: 'cap-b', adminHash: ADMIN });
   check('approve Mohamed -> number 2', r.data.number === 2, r.data);
   r = await action({ action: 'approve', captainId: 'cap-c', adminHash: ADMIN });
@@ -792,6 +810,7 @@ async function httpTests() {
   r = await action({ action: 'delete', captainId: 'cap-c', adminHash: ADMIN });
   check('delete #3 ok', r.status === 200 && r.data.ok === true, r.data);
   await action({ action: 'register', captain: { id: 'cap-d', name: 'Omar', phone: '01004445555' } });
+  await uploadBothPhotos('cap-d');
   r = await action({ action: 'approve', captainId: 'cap-d', adminHash: ADMIN });
   check('approve after delete reuses smallest free number (3)', r.data.number === 3, r.data);
 
@@ -861,7 +880,8 @@ async function httpTests() {
   // idPhotoUri must be "" in /api/state responses.
   st = await getState();
   check('state strips idPhotoUri to ""', st.captains.every((c) => c.idPhotoUri === ''), st.captains);
-  const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x03]).toString('base64');
+  // (tinyJpeg is defined at the top of httpTests — the approve
+  // gate needs it before the first approve.)
   r = await encPost('/api/idphoto', { captainId: keptAId, data: tinyJpeg });
   check('idphoto upload ok', r.status === 200 && r.data.ok === true, r.data);
   r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
@@ -886,11 +906,14 @@ async function httpTests() {
   check('idphoto intact after rejected uploads', r.status === 200 && r.data.data === tinyJpeg, r.status);
 
   // --- v2.4 face photo: same endpoint, separate key, kind "face" ---
-  const faceJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x09, 0x08, 0x07]).toString('base64');
+  // (faceJpeg is defined at the top of httpTests.)
+  // The face photo was already uploaded before approval (v2.5.4
+  // gate), so GET returns it straight away — there is no
+  // "before upload" state for this captain anymore.
   r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
-  check('idphoto GET face before upload -> 404', r.status === 404, r.status);
+  check('idphoto GET face returns the pre-approve upload', r.status === 200 && r.data.data === faceJpeg, r.data);
   r = await encPost('/api/idphoto', { captainId: keptAId, data: faceJpeg, kind: 'face' });
-  check('idphoto face upload ok', r.status === 200 && r.data.ok === true, r.data);
+  check('idphoto face re-upload ok', r.status === 200 && r.data.ok === true, r.data);
   r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
   check('idphoto GET face returns face data', r.status === 200 && r.data.data === faceJpeg, r.data);
   // Separation: the ID photo is untouched by the face upload.
@@ -945,14 +968,21 @@ async function httpTests() {
   check('idphoto ID photo intact after refused delete', r.status === 200 && r.data.data === tinyJpeg, r.status);
 
   // --- v2.5.2 captain face (profile) photo delete (from "ملفي") ---
-  // The captain's profile photo is OPTIONAL (Adam 2026-11-29
-  // 15:04): he may delete it any time; only the ID photo stays
-  // undeletable. The face photo was uploaded earlier in this
-  // section, so the first delete removes it (deleted 1).
+  // v2.5.4 (FINAL RULE — الكابتن كل حاجة إجباري): the app no
+  // longer offers a delete button for the captain's photo, but
+  // the endpoint stays — and deleting a captain's face photo
+  // now takes him OFFLINE (available=false) so he cannot
+  // receive requests until he adds a photo again. Only the ID
+  // photo stays undeletable. The face photo was uploaded
+  // earlier in this section, so the first delete removes it
+  // (deleted 1).
   r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
   check('idphoto face delete ok, deleted 1', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
   r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
   check('idphoto GET face after delete -> 404', r.status === 404, r.status);
+  st = await getState();
+  check('face delete takes the captain offline (v2.5.4)',
+    capByNumber(st, 1).available === false, capByNumber(st, 1));
   // Idempotent: deleting again still ok, deleted 0.
   r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
   check('idphoto face delete again ok, deleted 0', r.status === 200 && r.data.ok === true && r.data.deleted === 0, r.data);
@@ -964,11 +994,44 @@ async function httpTests() {
   check('idphoto face re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
   r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
   check('idphoto GET face after re-upload returns data', r.status === 200 && r.data.data === faceJpeg, r.data);
+  // ...and with the photo back, the captain can go available again.
+  r = await action({ action: 'setAvailable', number: 1, available: true });
+  check('setAvailable works once the face photo is back', r.status === 200 && r.data.available === true, r.data);
   // Re-upload after delete works (change-photo flow).
   r = await encPost('/api/idphoto', { customerPhone: custPhone, data: custJpeg, kind: 'customer' });
   check('idphoto customer re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
   r = await encGet('/api/idphoto?id=' + custPhone + '&kind=customer&adminHash=' + ADMIN);
   check('idphoto GET customer after re-upload returns data', r.status === 200 && r.data.data === custJpeg, r.data);
+
+  // --- v2.5.4 photo gates: approve + setAvailable need photos ---
+  // (FINAL RULE — الكابتن كل حاجة إجباري): a fresh captain is
+  // refused approval until the ID photo AND the face photo are
+  // both uploaded; deleting the face photo takes him offline,
+  // and setAvailable refuses until the photo is back.
+  await action({ action: 'register', captain: { id: 'cap-gate', name: 'Gate', phone: '01007776666' } });
+  r = await action({ action: 'approve', captainId: 'cap-gate', adminHash: ADMIN });
+  check('approve with no photos -> 400 missing_photo', r.status === 400 && r.data.error === 'missing_photo', r.data);
+  r = await encPost('/api/idphoto', { captainId: 'cap-gate', data: tinyJpeg });
+  check('gate captain ID photo upload ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'approve', captainId: 'cap-gate', adminHash: ADMIN });
+  check('approve with ID photo only -> 400 missing_photo', r.status === 400 && r.data.error === 'missing_photo', r.data);
+  r = await encPost('/api/idphoto', { captainId: 'cap-gate', data: faceJpeg, kind: 'face' });
+  check('gate captain face photo upload ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'approve', captainId: 'cap-gate', adminHash: ADMIN });
+  check('approve with ID + face photos ok', r.status === 200 && r.data.number > 0, r.data);
+  const gateNum = r.data.number;
+  st = await getState();
+  check('approved gate captain is available', capByNumber(st, gateNum).available === true, capByNumber(st, gateNum));
+  r = await encPost('/api/idphoto', { captainId: 'cap-gate', kind: 'face', delete: true });
+  check('gate captain face delete ok, deleted 1', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
+  st = await getState();
+  check('face delete takes the gate captain offline', capByNumber(st, gateNum).available === false, capByNumber(st, gateNum));
+  r = await action({ action: 'setAvailable', number: gateNum, available: true });
+  check('setAvailable without face photo stays false', r.status === 200 && r.data.available === false, r.data);
+  r = await encPost('/api/idphoto', { captainId: 'cap-gate', data: faceJpeg, kind: 'face' });
+  check('gate captain face re-upload ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'setAvailable', number: gateNum, available: true });
+  check('setAvailable works once the face photo is back', r.status === 200 && r.data.available === true, r.data);
 
   // --- payment validation ---
   r = await action({ action: 'create', req: { id: 'req-bad-pay', customerName: 'X', pickup: 'a', destination: 'b', price: 10, payment: 'visa', status: 'waiting', createdAt: Date.now() } });
