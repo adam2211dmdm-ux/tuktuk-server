@@ -1,10 +1,37 @@
-# TukTuk Borg El Arab — v2.5.2 Online Server
+# TukTuk Borg El Arab — v2.5.3 Online Server
 
 Online (v2) backend for the TukTuk Borg El Arab app (Egypt, Arabic RTL,
 cash-only rides). Replaces the v1 on-phone backend (`LocalBackend`) with
 one shared state that every phone polls, so a customer on one phone and
 a captain on another phone see the same queue, offers and trips in real
 time (well — poll time; see Honest limits).
+
+## v2.5.3 (2026-11-29) — photo gates: captain everything mandatory, customer optional (Adam 16:26, FINAL RULE)
+
+- **Approve gate:** `POST /api/action {action:"approve"}` now
+  needs the ID photo AND the face photo together — it checks
+  the Redis keys (`tuktuk:v1:photo:<id>` + `tuktuk:v1:face:<id>`)
+  directly (the state only carries `""` for both) and returns
+  400 `{error:"missing_photo"}` when either is missing. A
+  captain missing a photo stays pending (no number, no trial).
+- **setAvailable gate:** `{action:"setAvailable", available:true}`
+  refuses a captain without a face photo — returns 200
+  `{ok:true, available:false}` (same shape as the suspended
+  case). Turning OFF always works.
+- **Face delete takes the captain offline:** POST `/api/idphoto`
+  `{kind:"face", delete:true}` now also forces
+  `available=false` in the state (via `withState`), so a
+  captain whose face photo is deleted cannot receive requests
+  until he adds one again. The customer delete is untouched
+  (no availability); kind `"id"` → 400 `invalid_kind` FOREVER.
+- No `lib/logic.js` change was needed — `assignNext` stays
+  pure; enforcement is via these three gates (+ the app's own
+  `assignNext` filter in `LocalBackend`). Tests: `npm test`
+  **305/305** (local 224 + crypto 70 + upstash-path 11), +15
+  new gate checks (approve/setAvailable/face-delete, incl.
+  photos uploaded before every approve in the tests).
+  **Deploy together with the v2.5.4 app** — the v2.5.2 server
+  would approve a photo-less captain and let him go available.
 
 ## v2.5.2 (2026-11-29) — captain face photo delete (Adam 15:04)
 
@@ -643,4 +670,3 @@ act '{"action":"cancel","requestId":"req-1","by":"customer","reason":"test"}'
   store + stubbed Upstash). After deploy, run the Step 5 smoke test
   and confirm `/api/state` decrypts to the 5 default zones before
   shipping the v2.3 app.
-

@@ -4,9 +4,43 @@ Date: 2026-11-28 (v2.3 section added 2026-11-28 ~23:11 EET; v2.4
 section added 2026-11-29 ~13:33 EET, chat add-on + 15-min
 retention 2026-11-29 ~13:40 EET; v2.5 section added 2026-11-29
 ~12:10 EET; v2.5.1 section added 2026-11-29 ~14:55 EET;
-v2.5.2 section added 2026-11-29 ~15:15 EET). Run by
+v2.5.2 section added 2026-11-29 ~15:15 EET; v2.5.3 section
+added 2026-11-29 ~16:45 EET). Run by
 the server agent (no Vercel account, no Upstash instance, no
 deploy from here).
+
+## v2.5.3 result: 305 passed, 0 failed (224 local + 70 crypto + 11 Upstash-path)
+
+New v2.5.3 checks (+15 over the v2.5.2 baseline of 290):
+
+- **Approve gate — HTTP (+7, `test/local-test.cjs`, end of
+  `httpTests` on a fresh captain `cap-gate`):** approve with no
+  photos → 400 `missing_photo`; ID photo only → 400
+  `missing_photo`; ID + face → 200 (number > 0); approved
+  captain is available; face delete → ok, `deleted: 1`;
+  state shows available=false after the face delete;
+  setAvailable(true) without a face photo stays false; face
+  re-upload ok; setAvailable(true) works once the photo is back.
+- **Pre-approve uploads (+0 checks, scaffolding):** the two
+  test JPEGs moved to the top of `httpTests` with an
+  `uploadBothPhotos(id)` helper — every approve in the file
+  (Ahmed, Mohamed, Karim, Omar) now uploads ID + face first,
+  and the "GET face before upload → 404" check became "GET
+  face returns the pre-approve upload". Same in
+  `test/crypto-test.cjs` (+2 upload checks before cap-z's
+  approve; the idphoto section re-uploads the same bytes).
+- **Face delete takes the captain offline (+3, local-test
+  v2.5.2 section):** after keptAId's face delete, state shows
+  #1 available=false; after the re-upload, setAvailable(true)
+  returns available=true again.
+
+Files changed for v2.5.3: `api/action.js` (approve: `redis.get`
+on both photo keys, 400 `missing_photo`; setAvailable: no face
+key → 200 `{available:false}`), `api/idphoto.js` (face delete
+also forces `available=false` via `withState`; import
+extended), `test/local-test.cjs`, `test/crypto-test.cjs`,
+`package.json` 2.5.3. No `lib/logic.js` change.
+**Deploy together with the v2.5.4 app.**
 
 ## v2.5.2 result: 290 passed, 0 failed (211 local + 68 crypto + 11 Upstash-path)
 
