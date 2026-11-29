@@ -247,6 +247,15 @@ async function dispatch(state, body, now) {
       const cap = findCaptainById(state, body.captainId);
       if (!cap) return { status: 404, body: { error: 'not_found' } };
       if (cap.status !== 'pending') return { status: 400, body: { error: 'not_pending' } };
+      // v2.5.4 (FINAL RULE — الكابتن كل حاجة إجباري): approval
+      // needs the ID photo AND the face photo together. The
+      // photo bytes live in separate Redis keys (the state only
+      // carries "" for both), so check the keys directly.
+      const [idPhoto, facePhoto] = await Promise.all([
+        redis.get(logic.PHOTO_KEY_PREFIX + cap.id),
+        redis.get(logic.FACE_KEY_PREFIX + cap.id),
+      ]);
+      if (!idPhoto || !facePhoto) return { status: 400, body: { error: 'missing_photo' } };
       cap.number = logic.nextCaptainNumber(state.captains);
       cap.status = 'approved';
       cap.available = true;
@@ -285,6 +294,18 @@ async function dispatch(state, body, now) {
       if (!cap) return { status: 404, body: { error: 'not_found' } };
       const want = body.available === true;
       // A suspended captain cannot re-enable himself from his own toggle.
+      // v2.5.4 (FINAL RULE — الكابتن كل حاجة إجباري): neither can
+      // a captain without a face photo — he adds the photo from
+      // "ملفي" first. The photo bytes live in the separate face
+      // key (the state only carries ""), so check the key. The
+      // 200 {available:false} shape matches the suspended case.
+      if (want && !cap.suspended) {
+        const facePhoto = await redis.get(logic.FACE_KEY_PREFIX + cap.id);
+        if (!facePhoto) {
+          cap.available = false;
+          return { status: 200, body: { ok: true, available: false } };
+        }
+      }
       cap.available = cap.suspended && want ? false : want;
       return { status: 200, body: { ok: true, available: cap.available } };
     }

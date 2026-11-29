@@ -16,7 +16,13 @@
 // the customer removes his profile photo from "ملفي". v2.5.2:
 // POST {kind:"face", captainId, delete:true} DELETES the
 // captain's PROFILE (face) photo too — the captain removes his
-// optional profile photo from "ملفي". Delete is allowed ONLY for
+// optional profile photo from "ملفي". v2.5.4 (FINAL RULE —
+// الكابتن كل حاجة إجباري): the captain's photo is MANDATORY
+// everywhere, so the app no longer offers a delete button for it
+// — but the endpoint stays (a direct call still works) and
+// deleting a captain's face photo also takes him OFFLINE
+// (available=false in the state), so he cannot receive requests
+// until he adds a photo again. Delete is allowed ONLY for
 // kind "customer" and "face" — the ID photo ("id") is the
 // approval record and can NEVER be deleted through this endpoint
 // (the admin deletes the captain). Idempotent: deleting a
@@ -46,7 +52,7 @@
 const { redis } = require('../lib/redis');
 const logic = require('../lib/logic');
 const crypto = require('../lib/crypto');
-const { loadState } = require('../lib/state');
+const { loadState, withState } = require('../lib/state');
 const { json, sendEnvelope, readEnvelopeBody } = require('../lib/util');
 
 function decodePhoto(data) {
@@ -131,6 +137,16 @@ module.exports = async (req, res) => {
       }
       try {
         const deleted = await redis.del(key);
+        // v2.5.4: deleting a captain's face photo also takes him
+        // offline — a captain without a photo cannot receive
+        // requests until he adds one (setAvailable refuses the
+        // same way). The customer photo has no availability.
+        if (body.kind === 'face') {
+          await withState(async (state) => {
+            const cap = (state.captains || []).find((c) => c.id === captainId);
+            if (cap) cap.available = false;
+          });
+        }
         return sendEnvelope(res, 200, { ok: true, deleted: deleted ? 1 : 0 });
       } catch (e) {
         console.error('[tuktuk-server] /api/idphoto DELETE error:', e);
