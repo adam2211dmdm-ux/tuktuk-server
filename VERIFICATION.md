@@ -3,9 +3,37 @@
 Date: 2026-11-28 (v2.3 section added 2026-11-28 ~23:11 EET; v2.4
 section added 2026-11-29 ~13:33 EET, chat add-on + 15-min
 retention 2026-11-29 ~13:40 EET; v2.5 section added 2026-11-29
-~12:10 EET; v2.5.1 section added 2026-11-29 ~14:55 EET). Run by
+~12:10 EET; v2.5.1 section added 2026-11-29 ~14:55 EET;
+v2.5.2 section added 2026-11-29 ~15:15 EET). Run by
 the server agent (no Vercel account, no Upstash instance, no
 deploy from here).
+
+## v2.5.2 result: 290 passed, 0 failed (211 local + 68 crypto + 11 Upstash-path)
+
+New v2.5.2 checks (+4 over the v2.5.1 baseline of 286, all in
+`test/local-test.cjs`, live-HTTP block after the v2.5.1
+customer-delete block):
+
+- **Captain face photo delete — HTTP (+4 net):** the old
+  "delete kind face → 400" check is replaced by the delete
+  flow — POST `{captainId, kind:"face", delete:true}` ok,
+  `deleted: 1`; GET face after delete → 404; delete again ok,
+  `deleted: 0` (idempotent); the ID photo is intact after the
+  face delete; re-upload after delete ok and GET returns the
+  data (change-photo flow). The "delete kind id → 400
+  `invalid_kind`" check stays (the ID photo is the approval
+  record and is never deletable).
+
+Files changed for v2.5.2: `api/idphoto.js` ONLY (POST
+`delete:true` branch now allows kind `"face"` as well as
+`"customer"` — `redis.del` on the face key; kind `"id"` still
+400; no `lib/logic.js` change — `normalizeCaptain` /
+`dedupeByPhone` already treat an empty photo as "no photo"),
+`test/local-test.cjs` (face-delete flow), `package.json`
+(2.5.2). **Deploy note:** a v2.5.2 app deleting a captain
+face photo against the v2.5.1 server gets a 400 and the old
+photo stays on the customer's phone until this server is
+deployed, so server + app go live together.
 
 ## v2.5.1 result: 286 passed, 0 failed (207 local + 68 crypto + 11 Upstash-path)
 

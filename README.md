@@ -1,10 +1,25 @@
-# TukTuk Borg El Arab — v2.5.1 Online Server
+# TukTuk Borg El Arab — v2.5.2 Online Server
 
 Online (v2) backend for the TukTuk Borg El Arab app (Egypt, Arabic RTL,
 cash-only rides). Replaces the v1 on-phone backend (`LocalBackend`) with
 one shared state that every phone polls, so a customer on one phone and
 a captain on another phone see the same queue, offers and trips in real
 time (well — poll time; see Honest limits).
+
+## v2.5.2 (2026-11-29) — captain face photo delete (Adam 15:04)
+
+- **Delete:** POST `/api/idphoto` with `{captainId,
+  kind:"face", delete:true}` deletes the captain's PROFILE
+  (face) photo bytes (Redis DEL on `tuktuk:v1:face:<id>`) and
+  returns `{ok:true, deleted:0|1}` — idempotent. Delete is
+  allowed for kind `"customer"` (v2.5.1) AND kind `"face"`
+  (v2.5.2); kind `"id"` → 400 `invalid_kind` FOREVER — the ID
+  photo is the approval record and can never be deleted this
+  way. No `lib/logic.js` change was needed. Tests: `npm test`
+  290/290 (local 211 + crypto 68 + upstash-path 11), +4 new
+  face-delete checks. **Deploy together with the v2.5.2 app**
+  — the v2.5.1 server rejects a face delete with 400 and the
+  old photo would stay on the customer's phone.
 
 ## v2.5.1 (2026-11-29) — customer photo delete (Adam 14:47)
 
@@ -628,4 +643,3 @@ act '{"action":"cancel","requestId":"req-1","by":"customer","reason":"test"}'
   store + stubbed Upstash). After deploy, run the Step 5 smoke test
   and confirm `/api/state` decrypts to the 5 default zones before
   shipping the v2.3 app.
-
