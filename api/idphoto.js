@@ -13,11 +13,17 @@
 // instead of `captainId` (same value, clearer name).
 // v2.5.1: POST {kind:"customer", customerPhone, delete:true}
 // DELETES the customer's photo (Redis DEL on the custface key) —
-// the customer removes his profile photo from "ملفي". Delete is
-// allowed ONLY for kind "customer" (a captain's ID/face photos
-// are never deletable this way — the admin deletes the captain).
+// the customer removes his profile photo from "ملفي". v2.5.2:
+// POST {kind:"face", captainId, delete:true} DELETES the
+// captain's PROFILE (face) photo too — the captain removes his
+// optional profile photo from "ملفي". Delete is allowed ONLY for
+// kind "customer" and "face" — the ID photo ("id") is the
+// approval record and can NEVER be deleted through this endpoint
+// (the admin deletes the captain). Idempotent: deleting a
+// missing photo still returns ok (deleted: 0).
 // -> ENVELOPED {ok:true, deleted:0|1}
-//   400 {error:"invalid_kind"} when delete is asked for any other kind.
+//   400 {error:"invalid_kind"} when delete is asked for kind "id"
+//   or any other kind.
 // -> ENVELOPED {ok:true}
 //   400 {error:"photo_too_large"} / {error:"invalid_photo"} /
 //   {error:"invalid_kind"}
@@ -114,12 +120,13 @@ module.exports = async (req, res) => {
     if (!captainId) return sendEnvelope(res, 400, { error: 'invalid_captain_id' });
     const key = photoKey(captainId, body.kind);
     if (!key) return sendEnvelope(res, 400, { error: 'invalid_kind' });
-    // v2.5.1: delete a CUSTOMER's photo (from "ملفي"). Only kind
-    // "customer" may be deleted — a captain's ID/face photos are
-    // never deletable through this endpoint. Idempotent: deleting
-    // a missing photo still returns ok (deleted: 0).
+    // v2.5.2: delete a CUSTOMER's photo (from "ملفي") or a
+    // CAPTAIN's PROFILE (face) photo (from his "ملفي"). The ID
+    // photo ("id") is the approval record and is NEVER deletable
+    // through this endpoint. Idempotent: deleting a missing
+    // photo still returns ok (deleted: 0).
     if (body.delete === true) {
-      if (body.kind !== 'customer') {
+      if (body.kind !== 'customer' && body.kind !== 'face') {
         return sendEnvelope(res, 400, { error: 'invalid_kind' });
       }
       try {
