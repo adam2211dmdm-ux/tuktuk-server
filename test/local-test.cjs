@@ -423,6 +423,74 @@ function logicTests() {
       logic.tick(st, now);
       return st.requests[0].messages.length === 0 && st.requests[0].endedAt === now - 16 * 60 * 1000;
     })());
+
+  // ---- v2.5 pure logic: customers (face photo + rating) ----
+  check('normalizeCustomer: phone normalised, defaults empty/0',
+    (() => {
+      const c = logic.normalizeCustomer({ phone: '+20 100 222-3333', name: 'Mona' });
+      const d = logic.normalizeCustomer({});
+      return c.phone === '01002223333' && c.name === 'Mona' && c.facePhotoUri === ''
+        && c.ratingSum === 0 && c.ratingCount === 0 && d.phone === '';
+    })());
+  check('normalizeReq: customerRating defaults 0, kept when set',
+    logic.normalizeReq({ id: 'x' }).customerRating === 0
+    && logic.normalizeReq({ id: 'x', customerRating: 4, customerRatingComment: 'هادية' }).customerRating === 4
+    && logic.normalizeReq({ id: 'x', customerRating: 4, customerRatingComment: 'هادية' }).customerRatingComment === 'هادية');
+  check('dedupeCustomers: same phone (two formats) = one record, ratings summed',
+    (() => {
+      const st = logic.normalizeState({ customers: [
+        { phone: '01002223333', name: 'Mona', ratingSum: 4, ratingCount: 1, createdAt: 100 },
+        { phone: '+20 100 222 3333', name: 'Mona', ratingSum: 5, ratingCount: 1, createdAt: 200 },
+      ] });
+      return st.customers.length === 1 && st.customers[0].ratingSum === 9
+        && st.customers[0].ratingCount === 2;
+    })());
+  check('dedupeCustomers: newer name wins, older kept when newer is empty',
+    (() => {
+      const a = logic.normalizeState({ customers: [
+        { phone: '01002223333', name: 'Mona', createdAt: 100 },
+        { phone: '01002223333', name: 'Mona Ali', createdAt: 200 },
+      ] });
+      const b = logic.normalizeState({ customers: [
+        { phone: '01002223333', name: 'Mona', createdAt: 100 },
+        { phone: '01002223333', name: '', createdAt: 200 },
+      ] });
+      return a.customers[0].name === 'Mona Ali' && b.customers[0].name === 'Mona';
+    })());
+  check('dedupeCustomers: newer face photo wins, older kept when newer is empty',
+    (() => {
+      const a = logic.normalizeState({ customers: [
+        { phone: '01002223333', facePhotoUri: 'face://old', createdAt: 100 },
+        { phone: '01002223333', facePhotoUri: 'face://new', createdAt: 200 },
+      ] });
+      const b = logic.normalizeState({ customers: [
+        { phone: '01002223333', facePhotoUri: 'face://old', createdAt: 100 },
+        { phone: '01002223333', facePhotoUri: '', createdAt: 200 },
+      ] });
+      return a.customers[0].facePhotoUri === 'face://new' && b.customers[0].facePhotoUri === 'face://old';
+    })());
+  check('publicCustomer: facePhotoUri stripped to ""',
+    logic.publicCustomer({ phone: '01002223333', facePhotoUri: 'face://f' }).facePhotoUri === '');
+  check('upsertCustomer: creates stub, fills empty name only, same record twice',
+    (() => {
+      const st = logic.emptyState();
+      const a = logic.upsertCustomer(st, '01002223333', 'Mona');
+      const b = logic.upsertCustomer(st, '+20 100 222 3333', 'Other');
+      return st.customers.length === 1 && a === b && b.name === 'Mona'
+        && logic.upsertCustomer(st, '', 'Nobody') === null;
+    })());
+  check('emptyState has customers []; old state without customers -> []',
+    logic.emptyState().customers.length === 0
+    && logic.normalizeState({}).customers.length === 0);
+  check('publicState includes customers with facePhotoUri stripped',
+    (() => {
+      const st = logic.normalizeState({ customers: [
+        { phone: '01002223333', name: 'Mona', facePhotoUri: 'face://f', ratingSum: 9, ratingCount: 2 },
+      ] });
+      const pub = logic.publicState(st);
+      return pub.customers.length === 1 && pub.customers[0].facePhotoUri === ''
+        && pub.customers[0].ratingSum === 9 && pub.customers[0].ratingCount === 2;
+    })());
 }
 
 // ---------------- (B) live HTTP ----------------
@@ -594,6 +662,58 @@ async function httpTests() {
   r = await action({ action: 'rate', requestId: 'req-2', stars: 9 });
   check('rate invalid stars -> ok:false invalid_stars', r.data.ok === false && r.data.reason === 'invalid_stars', r.data);
 
+  // --- v2.5: customers — registerCustomer + create upsert + rateCustomer ---
+  r = await action({ action: 'registerCustomer', customer: { phone: '+20 100 222 3333', name: 'Mona' } });
+  check('registerCustomer ok, phone normalised', r.status === 200 && r.data.ok === true && r.data.customer.phone === '01002223333', r.data);
+  st = await getState();
+  check('registerCustomer visible in state.customers, photo stripped',
+    st.customers.some((c) => c.phone === '01002223333' && c.name === 'Mona' && c.facePhotoUri === ''), st.customers);
+  r = await action({ action: 'registerCustomer', customer: { phone: '0100 222-3333', name: 'Mona Ali' } });
+  st = await getState();
+  check('registerCustomer same phone twice = one record, newer name wins',
+    st.customers.filter((c) => c.phone === '01002223333').length === 1
+    && st.customers.find((c) => c.phone === '01002223333').name === 'Mona Ali', st.customers);
+  r = await action({ action: 'registerCustomer', customer: { phone: '', name: 'Nobody' } });
+  check('registerCustomer empty phone -> 400 invalid_customer', r.status === 400 && r.data.error === 'invalid_customer', r.data);
+
+  const reqCust = {
+    id: 'req-cust', customerName: 'Laila', customerPhone: '01003334444',
+    pickup: 'بيتي', pickupLat: 30.0, pickupLng: 31.0,
+    destination: 'السوق', price: 30, payment: 'cash', status: 'waiting', createdAt: Date.now(),
+  };
+  r = await action({ action: 'create', req: reqCust });
+  check('create req-3 offered', r.data.req.status === 'offered', r.data.req);
+  const offered3 = r.data.req.assignedCaptain;
+  st = await getState();
+  check('create upserts the customer stub (name + phone, no rating yet)',
+    st.customers.some((c) => c.phone === '01003334444' && c.name === 'Laila' && c.ratingCount === 0), st.customers);
+  r = await action({ action: 'rateCustomer', requestId: 'req-cust', stars: 4, comment: 'هادية' });
+  check('rateCustomer before done -> ok:false not_done', r.data.ok === false && r.data.reason === 'not_done', r.data);
+  st = await getState();
+  let cur3 = reqById(st, 'req-cust');
+  const capBefore = capByNumber(st, offered3);
+  const capRatingBefore = capBefore ? capBefore.ratingSum + '/' + capBefore.ratingCount : '?';
+  await action({ action: 'save', req: { ...cur3, status: 'accepted' } });
+  await action({ action: 'save', req: { ...cur3, status: 'done' } });
+  r = await action({ action: 'rateCustomer', requestId: 'req-cust', stars: 4, comment: 'هادية' });
+  check('rateCustomer done trip ok', r.status === 200 && r.data.ok === true && r.data.req.customerRating === 4, r.data);
+  st = await getState();
+  const ratedCust = st.customers.find((c) => c.phone === '01003334444');
+  check('customer ratingSum/ratingCount updated', ratedCust && ratedCust.ratingSum === 4 && ratedCust.ratingCount === 1, ratedCust);
+  const capAfter = capByNumber(st, offered3);
+  check('rateCustomer does NOT touch the captain rating',
+    (capAfter ? capAfter.ratingSum + '/' + capAfter.ratingCount : '?') === capRatingBefore, capAfter);
+  check('rateCustomer does NOT set the captain-side rating', reqById(st, 'req-cust').rating === 0, reqById(st, 'req-cust'));
+  r = await action({ action: 'rateCustomer', requestId: 'req-cust', stars: 5 });
+  check('rateCustomer twice -> ok:false already_rated', r.data.ok === false && r.data.reason === 'already_rated', r.data);
+  r = await action({ action: 'rateCustomer', requestId: 'req-cust', stars: 9 });
+  check('rateCustomer invalid stars -> ok:false invalid_stars', r.data.ok === false && r.data.reason === 'invalid_stars', r.data);
+  r = await action({ action: 'rateCustomer', requestId: 'req-nope', stars: 5 });
+  check('rateCustomer unknown request -> 404', r.status === 404, r.status);
+  r = await action({ action: 'rate', requestId: 'req-cust', stars: 5, comment: 'تمام' });
+  check('rate captain after rateCustomer ok, both ratings present',
+    r.data.ok === true && r.data.req.rating === 5 && r.data.req.customerRating === 4, r.data);
+
   // --- v2.4 trip chat: messages inside the request, via the envelope ---
   const reqChat = {
     id: 'req-chat', customerName: 'Omar', customerPhone: '01001110000',
@@ -697,7 +817,7 @@ async function httpTests() {
   r = await action({ action: 'setAvailable', number: 1, available: true });
   check('unsuspended captain can go available again', r.data.available === true, r.data);
   // Clean up: cancel req-3 so it stops occupying its captain.
-  await action({ action: 'cancel', requestId: 'req-3', by: 'customer', reason: 'test cleanup' });
+  await action({ action: 'cancel', requestId: 'req-cust', by: 'customer', reason: 'test cleanup' });
 
   // --- reject flow ---
   await action({ action: 'register', captain: { id: 'cap-e', name: 'Bad', phone: '01006667777' } });
@@ -785,6 +905,27 @@ async function httpTests() {
   // The state strips the face-photo field too.
   st = await getState();
   check('state strips facePhotoUri to ""', st.captains.every((c) => c.facePhotoUri === ''), st.captains);
+
+  // --- v2.5 customer photo: same endpoint, separate key, kind "customer" ---
+  const custPhone = '01002223333';
+  r = await encGet('/api/idphoto?id=' + custPhone + '&kind=customer&adminHash=' + ADMIN);
+  check('idphoto GET customer before upload -> 404', r.status === 404, r.status);
+  const custJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x03]).toString('base64');
+  r = await encPost('/api/idphoto', { customerPhone: custPhone, data: custJpeg, kind: 'customer' });
+  check('idphoto customer upload ok (customerPhone field)', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + custPhone + '&kind=customer&adminHash=' + ADMIN);
+  check('idphoto GET customer returns customer data', r.status === 200 && r.data.data === custJpeg, r.data);
+  // Separation: the customer photo is NOT the captain face photo
+  // (same id) and NOT the captain ID photo.
+  r = await encGet('/api/idphoto?id=' + custPhone + '&kind=face&adminHash=' + ADMIN);
+  check('idphoto GET face for the customer phone -> 404', r.status === 404, r.status);
+  r = await encGet('/api/idphoto?id=' + custPhone + '&adminHash=' + ADMIN);
+  check('idphoto GET id for the customer phone -> 404', r.status === 404, r.status);
+  // A captain face upload under the same id does not clobber the customer photo.
+  r = await encPost('/api/idphoto', { captainId: custPhone, data: faceJpeg, kind: 'face' });
+  check('idphoto face upload under same id ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + custPhone + '&kind=customer&adminHash=' + ADMIN);
+  check('idphoto GET customer intact after face upload', r.status === 200 && r.data.data === custJpeg, r.data);
 
   // --- payment validation ---
   r = await action({ action: 'create', req: { id: 'req-bad-pay', customerName: 'X', pickup: 'a', destination: 'b', price: 10, payment: 'visa', status: 'waiting', createdAt: Date.now() } });
