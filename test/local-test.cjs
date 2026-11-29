@@ -935,17 +935,35 @@ async function httpTests() {
   // Idempotent: deleting again still ok, deleted 0.
   r = await encPost('/api/idphoto', { customerPhone: custPhone, kind: 'customer', delete: true });
   check('idphoto customer delete again ok, deleted 0', r.status === 200 && r.data.ok === true && r.data.deleted === 0, r.data);
-  // Delete is customer-only: a captain's ID / face photo can never
-  // be deleted through this endpoint — and the captain photos that
-  // share the same id are untouched by the customer delete above.
+  // Delete is customer + captain-PROFILE only: the ID photo can
+  // never be deleted through this endpoint (it is the approval
+  // record) — and the captain photos that share the same id are
+  // untouched by the customer delete above.
   r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'id', delete: true });
   check('idphoto delete kind id -> 400 invalid_kind', r.status === 400 && r.data.error === 'invalid_kind', r.data);
-  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
-  check('idphoto delete kind face -> 400 invalid_kind', r.status === 400 && r.data.error === 'invalid_kind', r.data);
   r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
-  check('idphoto ID photo intact after refused deletes', r.status === 200 && r.data.data === tinyJpeg, r.status);
+  check('idphoto ID photo intact after refused delete', r.status === 200 && r.data.data === tinyJpeg, r.status);
+
+  // --- v2.5.2 captain face (profile) photo delete (from "ملفي") ---
+  // The captain's profile photo is OPTIONAL (Adam 2026-11-29
+  // 15:04): he may delete it any time; only the ID photo stays
+  // undeletable. The face photo was uploaded earlier in this
+  // section, so the first delete removes it (deleted 1).
+  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
+  check('idphoto face delete ok, deleted 1', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
   r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
-  check('idphoto face photo intact after refused deletes', r.status === 200 && r.data.data === faceJpeg, r.status);
+  check('idphoto GET face after delete -> 404', r.status === 404, r.status);
+  // Idempotent: deleting again still ok, deleted 0.
+  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
+  check('idphoto face delete again ok, deleted 0', r.status === 200 && r.data.ok === true && r.data.deleted === 0, r.data);
+  // The ID photo is untouched by the face delete.
+  r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
+  check('idphoto ID photo intact after face delete', r.status === 200 && r.data.data === tinyJpeg, r.status);
+  // Re-upload after delete works (change-photo flow).
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: faceJpeg, kind: 'face' });
+  check('idphoto face re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
+  check('idphoto GET face after re-upload returns data', r.status === 200 && r.data.data === faceJpeg, r.data);
   // Re-upload after delete works (change-photo flow).
   r = await encPost('/api/idphoto', { customerPhone: custPhone, data: custJpeg, kind: 'customer' });
   check('idphoto customer re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
