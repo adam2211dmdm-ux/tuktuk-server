@@ -927,6 +927,31 @@ async function httpTests() {
   r = await encGet('/api/idphoto?id=' + custPhone + '&kind=customer&adminHash=' + ADMIN);
   check('idphoto GET customer intact after face upload', r.status === 200 && r.data.data === custJpeg, r.data);
 
+  // --- v2.5.1 customer photo delete (from "ملفي") ---
+  r = await encPost('/api/idphoto', { customerPhone: custPhone, kind: 'customer', delete: true });
+  check('idphoto customer delete ok, deleted 1', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
+  r = await encGet('/api/idphoto?id=' + custPhone + '&kind=customer&adminHash=' + ADMIN);
+  check('idphoto GET customer after delete -> 404', r.status === 404, r.status);
+  // Idempotent: deleting again still ok, deleted 0.
+  r = await encPost('/api/idphoto', { customerPhone: custPhone, kind: 'customer', delete: true });
+  check('idphoto customer delete again ok, deleted 0', r.status === 200 && r.data.ok === true && r.data.deleted === 0, r.data);
+  // Delete is customer-only: a captain's ID / face photo can never
+  // be deleted through this endpoint — and the captain photos that
+  // share the same id are untouched by the customer delete above.
+  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'id', delete: true });
+  check('idphoto delete kind id -> 400 invalid_kind', r.status === 400 && r.data.error === 'invalid_kind', r.data);
+  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
+  check('idphoto delete kind face -> 400 invalid_kind', r.status === 400 && r.data.error === 'invalid_kind', r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
+  check('idphoto ID photo intact after refused deletes', r.status === 200 && r.data.data === tinyJpeg, r.status);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
+  check('idphoto face photo intact after refused deletes', r.status === 200 && r.data.data === faceJpeg, r.status);
+  // Re-upload after delete works (change-photo flow).
+  r = await encPost('/api/idphoto', { customerPhone: custPhone, data: custJpeg, kind: 'customer' });
+  check('idphoto customer re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + custPhone + '&kind=customer&adminHash=' + ADMIN);
+  check('idphoto GET customer after re-upload returns data', r.status === 200 && r.data.data === custJpeg, r.data);
+
   // --- payment validation ---
   r = await action({ action: 'create', req: { id: 'req-bad-pay', customerName: 'X', pickup: 'a', destination: 'b', price: 10, payment: 'visa', status: 'waiting', createdAt: Date.now() } });
   check('payment visa rejected -> 400 invalid_payment', r.status === 400 && r.data.error === 'invalid_payment', r.data);
