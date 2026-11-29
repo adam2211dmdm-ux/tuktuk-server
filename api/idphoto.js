@@ -11,6 +11,13 @@
 // photos live in separate keys so one can never overwrite another.
 // For kind "customer" the id may be sent as `customerPhone`
 // instead of `captainId` (same value, clearer name).
+// v2.5.1: POST {kind:"customer", customerPhone, delete:true}
+// DELETES the customer's photo (Redis DEL on the custface key) —
+// the customer removes his profile photo from "ملفي". Delete is
+// allowed ONLY for kind "customer" (a captain's ID/face photos
+// are never deletable this way — the admin deletes the captain).
+// -> ENVELOPED {ok:true, deleted:0|1}
+//   400 {error:"invalid_kind"} when delete is asked for any other kind.
 // -> ENVELOPED {ok:true}
 //   400 {error:"photo_too_large"} / {error:"invalid_photo"} /
 //   {error:"invalid_kind"}
@@ -107,6 +114,22 @@ module.exports = async (req, res) => {
     if (!captainId) return sendEnvelope(res, 400, { error: 'invalid_captain_id' });
     const key = photoKey(captainId, body.kind);
     if (!key) return sendEnvelope(res, 400, { error: 'invalid_kind' });
+    // v2.5.1: delete a CUSTOMER's photo (from "ملفي"). Only kind
+    // "customer" may be deleted — a captain's ID/face photos are
+    // never deletable through this endpoint. Idempotent: deleting
+    // a missing photo still returns ok (deleted: 0).
+    if (body.delete === true) {
+      if (body.kind !== 'customer') {
+        return sendEnvelope(res, 400, { error: 'invalid_kind' });
+      }
+      try {
+        const deleted = await redis.del(key);
+        return sendEnvelope(res, 200, { ok: true, deleted: deleted ? 1 : 0 });
+      } catch (e) {
+        console.error('[tuktuk-server] /api/idphoto DELETE error:', e);
+        return json(res, 500, { error: 'server_error' });
+      }
+    }
     const decoded = decodePhoto(body.data);
     if (decoded.error) return sendEnvelope(res, 400, { error: decoded.error });
     try {
