@@ -491,6 +491,223 @@ function logicTests() {
       return pub.customers.length === 1 && pub.customers[0].facePhotoUri === ''
         && pub.customers[0].ratingSum === 9 && pub.customers[0].ratingCount === 2;
     })());
+
+  // ---- v2.5.5 monthly earnings: pure logic ----
+  check('normalizeEarning defaults',
+    (() => {
+      const e = logic.normalizeEarning({ requestId: 'r1', captainId: 'c1', number: 3, fare: 60, completedAt: 123 });
+      const d = logic.normalizeEarning({});
+      return e.requestId === 'r1' && e.captainId === 'c1' && e.number === 3 && e.fare === 60 && e.completedAt === 123
+        && d.requestId === '' && d.fare === 0 && d.completedAt === 0;
+    })());
+  check('recordEarning appends a done trip once (dedupe by requestId)',
+    (() => {
+      const st = logic.emptyState();
+      st.captains = [{ id: 'cap-1', number: 1, name: 'A', phone: '01001112222' }];
+      const req = { id: 'req-earn', status: 'done', assignedCaptain: 1, price: 60, endedAt: 1000 };
+      const ok = logic.recordEarning(st, req, 2000);
+      const again = logic.recordEarning(st, req, 2000);
+      return ok === true && again === false && st.earnings.length === 1
+        && st.earnings[0].fare === 60 && st.earnings[0].number === 1
+        && st.earnings[0].captainId === 'cap-1' && st.earnings[0].completedAt === 1000;
+    })());
+  check('recordEarning ignores cancelled / waiting / no captain / free trips',
+    (() => {
+      const st = logic.emptyState();
+      st.captains = [{ id: 'cap-1', number: 1, name: 'A', phone: '01001112222' }];
+      const now = Date.now();
+      const a = logic.recordEarning(st, { id: 'r1', status: 'cancelled', assignedCaptain: 1, price: 60 }, now);
+      const b = logic.recordEarning(st, { id: 'r2', status: 'accepted', assignedCaptain: 1, price: 60 }, now);
+      const c = logic.recordEarning(st, { id: 'r3', status: 'done', assignedCaptain: 0, price: 60 }, now);
+      const d = logic.recordEarning(st, { id: 'r4', status: 'done', assignedCaptain: 1, price: 0 }, now);
+      return a === false && b === false && c === false && d === false && st.earnings.length === 0;
+    })());
+  check('pruneEarnings drops entries older than 60 days',
+    (() => {
+      const st = logic.emptyState();
+      const now = Date.now();
+      const day = 24 * 3600 * 1000;
+      st.earnings = [
+        { requestId: 'old', captainId: 'c1', number: 1, fare: 10, completedAt: now - 61 * day },
+        { requestId: 'kept', captainId: 'c1', number: 1, fare: 20, completedAt: now - 59 * day },
+      ];
+      logic.pruneEarnings(st, now);
+      return st.earnings.length === 1 && st.earnings[0].requestId === 'kept';
+    })());
+  check('syncEarnings backfills done trips + prunes old ones',
+    (() => {
+      const st = logic.emptyState();
+      st.captains = [{ id: 'cap-1', number: 1, name: 'A', phone: '01001112222' }];
+      const now = Date.now();
+      const day = 24 * 3600 * 1000;
+      st.requests = [
+        { id: 'r-done', status: 'done', assignedCaptain: 1, price: 50, endedAt: now - day, createdAt: now - day },
+        { id: 'r-cancel', status: 'cancelled', assignedCaptain: 1, price: 50, endedAt: now - day },
+        { id: 'r-live', status: 'accepted', assignedCaptain: 1, price: 50 },
+      ];
+      st.earnings = [{ requestId: 'r-old', captainId: 'c1', number: 1, fare: 5, completedAt: now - 61 * day }];
+      logic.syncEarnings(st, now);
+      return st.earnings.length === 1 && st.earnings[0].requestId === 'r-done'
+        && st.earnings[0].fare === 50 && st.earnings[0].completedAt === now - day;
+    })());
+  check('emptyState has earnings []; old state without earnings -> []; publicState carries them',
+    logic.emptyState().earnings.length === 0
+    && logic.normalizeState({}).earnings.length === 0
+    && logic.publicState(logic.normalizeState({ earnings: [
+      { requestId: 'r1', captainId: 'c1', number: 1, fare: 60, completedAt: 1000 },
+    ] })).earnings.length === 1);
+  check('publicCaptain strips profilePhotoUri too (v2.5.5)',
+    logic.publicCaptain({ id: 'x', profilePhotoUri: 'profile://p', facePhotoUri: 'face://f', idPhotoUri: 'id://i' }).profilePhotoUri === ''
+    && logic.normalizeCaptain({ id: 'x', profilePhotoUri: 'profile://p' }).profilePhotoUri === 'profile://p');
+
+  // ---- v2.5.5 return-fee surcharge: pure logic (Adam 2026-11-29
+  // 17:15, gate corrected 17:23 + 17:25 FINAL) ----
+  // "Near" = approved + available + not suspended + not expired +
+  // GPS within NEAR_KM (3 km) of the pickup. Rejection or busyness
+  // does NOT cancel a near captain's existence. The 5 minutes are
+  // CONTINUOUS absence (noNearSince, stamped by tick() when no
+  // near captain exists, reset to 0 whenever one exists). The offer
+  // ALSO needs the request to have GPS and at least one
+  // offer-eligible captain (assignNext filter) — zero eligible
+  // captains -> never. Pickup GPS: (30.0, 31.0); 0.01 deg lat
+  // ~1.11 km, so lat 30.027 ~ 3.0 km (borderline far) and 30.026
+  // ~ 2.89 km (near).
+  const mkSurchargeState = (captains) => ({
+    captains: (captains || []).map((c) => ({
+      number: c.number, status: c.status || 'approved', available: c.available !== false,
+      suspended: !!c.suspended, lat: c.lat || 0, lng: c.lng || 0,
+      trialEndsAt: c.trialEndsAt === undefined ? Date.now() + logic.TRIAL_MS : c.trialEndsAt,
+      subscribedUntil: 0,
+    })),
+    requests: [],
+    complaints: [],
+    adminHash: ADMIN,
+    updatedAt: 0,
+  });
+  const farCap = { number: 1, lat: 30.5, lng: 31.5 }; // ~55 km away
+  const nearCap = { number: 2, lat: 30.026, lng: 31.0 }; // ~2.9 km — near
+  const farCap2 = { number: 3, lat: 30.5, lng: 31.0 }; // ~55 km away
+  const mkSurchargeReq = (id, extra) => logic.normalizeReq(Object.assign(
+    { id, status: 'waiting', pickupLat: 30.0, pickupLng: 31.0, price: 30, createdAt: Date.now() - 10 * 60 * 1000 },
+    extra || {}));
+  check('normalizeReq: basePrice defaults to price; surcharge fields default 0/false',
+    (() => {
+      const r = logic.normalizeReq({ id: 'x', price: 30 });
+      return r.basePrice === 30 && r.surcharge === 0 && r.surchargeOffered === false
+        && r.surchargeAt === 0 && r.surchargeDeclined === false && r.noNearSince === 0;
+    })());
+  check('hasNearCaptain: near captain exists (rejection does NOT cancel him)',
+    (() => {
+      const s = mkSurchargeState([nearCap]);
+      const r = mkSurchargeReq('r-near', { rejectedBy: '2' });
+      return logic.hasNearCaptain(s, r, Date.now()) === true;
+    })());
+  check('hasNearCaptain: busy near captain still counts as near',
+    (() => {
+      const s = mkSurchargeState([nearCap]);
+      s.requests.push(logic.normalizeReq({ id: 'other', status: 'accepted', assignedCaptain: 2 }));
+      const r = mkSurchargeReq('r-busy');
+      return logic.hasNearCaptain(s, r, Date.now()) === true;
+    })());
+  check('hasNearCaptain: far captains only -> false; no-GPS captain never near; suspended/expired/offline never near',
+    (() => {
+      const now = Date.now();
+      const sFar = mkSurchargeState([farCap, farCap2]);
+      const sNoGps = mkSurchargeState([{ number: 4 }]);
+      const sSusp = mkSurchargeState([Object.assign({}, nearCap, { suspended: true })]);
+      const sExp = mkSurchargeState([Object.assign({}, nearCap, { trialEndsAt: now - 1000 })]);
+      const sOff = mkSurchargeState([Object.assign({}, nearCap, { available: false })]);
+      const r = mkSurchargeReq('r-x');
+      return logic.hasNearCaptain(sFar, r, now) === false
+        && logic.hasNearCaptain(sNoGps, r, now) === false
+        && logic.hasNearCaptain(sSusp, r, now) === false
+        && logic.hasNearCaptain(sExp, r, now) === false
+        && logic.hasNearCaptain(sOff, r, now) === false
+        && logic.hasNearCaptain(sFar, mkSurchargeReq('r-nogps', { pickupLat: 0, pickupLng: 0 }), now) === false;
+    })());
+  check('(a) captains exist but all far for 5 continuous minutes -> surcharge offered, price unchanged',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([farCap, farCap2]);
+      const r = mkSurchargeReq('r-far');
+      s.requests.push(r);
+      logic.tick(s, now); // stamps noNearSince = now
+      if (r.noNearSince !== now || r.surchargeOffered) return false;
+      logic.tick(s, now + 4 * 60 * 1000 + 59000); // 4:59 — not yet
+      if (r.surchargeOffered) return false;
+      logic.tick(s, now + 5 * 60 * 1000); // 5:00 continuous
+      return r.surchargeOffered === true && r.surchargeAt === now + 5 * 60 * 1000 && r.price === 30;
+    })());
+  check('(b) zero eligible captains -> NO surcharge ever, however long the wait',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([]); // nobody at all
+      const r = mkSurchargeReq('r-none');
+      s.requests.push(r);
+      logic.tick(s, now + 30 * 60 * 1000);
+      return r.surchargeOffered === false && r.noNearSince === now + 30 * 60 * 1000;
+    })());
+  check('(b2) zero eligible because the only captain is suspended -> no surcharge',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([Object.assign({}, farCap, { suspended: true })]);
+      const r = mkSurchargeReq('r-susp');
+      s.requests.push(r);
+      logic.tick(s, now + 30 * 60 * 1000);
+      return r.surchargeOffered === false;
+    })());
+  check('(c) near captain exists and REJECTED the request -> no surcharge (normal)',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([nearCap, farCap2]);
+      const r = mkSurchargeReq('r-rej', { rejectedBy: '2' });
+      s.requests.push(r);
+      logic.tick(s, now + 30 * 60 * 1000);
+      return r.surchargeOffered === false && r.noNearSince === 0;
+    })());
+  check('(c2) near captain goes offline -> clock starts; 5 continuous minutes later the surcharge appears',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([nearCap, farCap2]);
+      const r = mkSurchargeReq('r-off', { rejectedBy: '2' });
+      s.requests.push(r);
+      logic.tick(s, now);
+      if (r.noNearSince !== 0 || r.surchargeOffered) return false;
+      s.captains[0].available = false; // the near captain goes offline
+      logic.tick(s, now + 1000); // noNearSince stamped
+      if (r.noNearSince !== now + 1000) return false;
+      logic.tick(s, now + 1000 + 5 * 60 * 1000);
+      return r.surchargeOffered === true;
+    })());
+  check('(c3) a near captain appears mid-wait -> the clock resets to 0',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([farCap]);
+      const r = mkSurchargeReq('r-reset');
+      s.requests.push(r);
+      logic.tick(s, now); // noNearSince = now
+      s.captains.push({ number: 9, status: 'approved', available: true, suspended: false, lat: 30.026, lng: 31.0, trialEndsAt: now + logic.TRIAL_MS, subscribedUntil: 0 });
+      logic.tick(s, now + 2 * 60 * 1000);
+      return r.noNearSince === 0 && r.surchargeOffered === false;
+    })());
+  check('no GPS on the request -> no surcharge, and noNearSince stays 0',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([farCap]);
+      const r = mkSurchargeReq('r-nogps', { pickupLat: 0, pickupLng: 0 });
+      s.requests.push(r);
+      logic.tick(s, now + 30 * 60 * 1000);
+      return r.surchargeOffered === false && r.noNearSince === 0;
+    })());
+  check('done/cancelled requests never get the offer and their clock is cleared',
+    (() => {
+      const now = Date.now();
+      const s = mkSurchargeState([farCap]);
+      const r = logic.normalizeReq({ id: 'r-done', status: 'done', pickupLat: 30.0, pickupLng: 31.0, price: 30, noNearSince: now - 10 * 60 * 1000 });
+      s.requests.push(r);
+      logic.tick(s, now);
+      return r.surchargeOffered === false && r.noNearSince === 0;
+    })());
 }
 
 // ---------------- (B) live HTTP ----------------
@@ -967,36 +1184,57 @@ async function httpTests() {
   r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
   check('idphoto ID photo intact after refused delete', r.status === 200 && r.data.data === tinyJpeg, r.status);
 
-  // --- v2.5.2 captain face (profile) photo delete (from "ملفي") ---
-  // v2.5.4 (FINAL RULE — الكابتن كل حاجة إجباري): the app no
-  // longer offers a delete button for the captain's photo, but
-  // the endpoint stays — and deleting a captain's face photo
-  // now takes him OFFLINE (available=false) so he cannot
-  // receive requests until he adds a photo again. Only the ID
-  // photo stays undeletable. The face photo was uploaded
-  // earlier in this section, so the first delete removes it
-  // (deleted 1).
+  // --- v2.5.5 captain photos split (Adam 2026-11-29 17:08 —
+  // "دي حاجه ودي حاجه"): the VERIFICATION photo (kind "face")
+  // is NEVER deletable anymore — like the ID photo, it is a
+  // verification record (only deleting the captain removes it).
+  // The separate PROFILE photo (kind "capprofile") IS deletable
+  // from "ملفي" and never touches availability or approval.
   r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
-  check('idphoto face delete ok, deleted 1', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
+  check('idphoto face delete -> 400 invalid_kind (verification record)', r.status === 400 && r.data.error === 'invalid_kind', r.data);
   r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
-  check('idphoto GET face after delete -> 404', r.status === 404, r.status);
+  check('idphoto GET face intact after refused delete', r.status === 200 && r.data.data === faceJpeg, r.data);
   st = await getState();
-  check('face delete takes the captain offline (v2.5.4)',
-    capByNumber(st, 1).available === false, capByNumber(st, 1));
-  // Idempotent: deleting again still ok, deleted 0.
-  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'face', delete: true });
-  check('idphoto face delete again ok, deleted 0', r.status === 200 && r.data.ok === true && r.data.deleted === 0, r.data);
-  // The ID photo is untouched by the face delete.
+  check('refused face delete keeps the captain available (v2.5.5)',
+    capByNumber(st, 1).available === true, capByNumber(st, 1));
+  // The ID photo is untouched by the refused face delete.
   r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
-  check('idphoto ID photo intact after face delete', r.status === 200 && r.data.data === tinyJpeg, r.status);
-  // Re-upload after delete works (change-photo flow).
-  r = await encPost('/api/idphoto', { captainId: keptAId, data: faceJpeg, kind: 'face' });
-  check('idphoto face re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
+  check('idphoto ID photo intact after refused face delete', r.status === 200 && r.data.data === tinyJpeg, r.data);
+  // --- v2.5.5 captain PROFILE photo: same endpoint, separate key, kind "capprofile" ---
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=capprofile&adminHash=' + ADMIN);
+  check('idphoto GET capprofile before upload -> 404', r.status === 404, r.status);
+  const profJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x0a, 0x0b, 0x0c]).toString('base64');
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: profJpeg, kind: 'capprofile' });
+  check('idphoto capprofile upload ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=capprofile&adminHash=' + ADMIN);
+  check('idphoto GET capprofile returns profile data', r.status === 200 && r.data.data === profJpeg, r.data);
+  // Separation: the profile photo is NOT the verification photo
+  // and NOT the ID photo (same captain id, three keys).
   r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
-  check('idphoto GET face after re-upload returns data', r.status === 200 && r.data.data === faceJpeg, r.data);
-  // ...and with the photo back, the captain can go available again.
-  r = await action({ action: 'setAvailable', number: 1, available: true });
-  check('setAvailable works once the face photo is back', r.status === 200 && r.data.available === true, r.data);
+  check('idphoto GET face intact after capprofile upload', r.status === 200 && r.data.data === faceJpeg, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&adminHash=' + ADMIN);
+  check('idphoto GET id intact after capprofile upload', r.status === 200 && r.data.data === tinyJpeg, r.data);
+  // The state strips the profile-photo field too.
+  st = await getState();
+  check('state strips profilePhotoUri to ""', st.captains.every((c) => c.profilePhotoUri === ''), st.captains);
+  // Deleting the profile photo works, is idempotent, and never
+  // touches availability or the verification photo.
+  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'capprofile', delete: true });
+  check('idphoto capprofile delete ok, deleted 1', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=capprofile&adminHash=' + ADMIN);
+  check('idphoto GET capprofile after delete -> 404', r.status === 404, r.status);
+  st = await getState();
+  check('capprofile delete keeps the captain available (v2.5.5)',
+    capByNumber(st, 1).available === true, capByNumber(st, 1));
+  r = await encPost('/api/idphoto', { captainId: keptAId, kind: 'capprofile', delete: true });
+  check('idphoto capprofile delete again ok, deleted 0', r.status === 200 && r.data.ok === true && r.data.deleted === 0, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=face&adminHash=' + ADMIN);
+  check('idphoto GET face intact after capprofile delete', r.status === 200 && r.data.data === faceJpeg, r.data);
+  // Re-upload after delete works (change-photo flow).
+  r = await encPost('/api/idphoto', { captainId: keptAId, data: profJpeg, kind: 'capprofile' });
+  check('idphoto capprofile re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await encGet('/api/idphoto?id=' + keptAId + '&kind=capprofile&adminHash=' + ADMIN);
+  check('idphoto GET capprofile after re-upload returns data', r.status === 200 && r.data.data === profJpeg, r.data);
   // Re-upload after delete works (change-photo flow).
   r = await encPost('/api/idphoto', { customerPhone: custPhone, data: custJpeg, kind: 'customer' });
   check('idphoto customer re-upload after delete ok', r.status === 200 && r.data.ok === true, r.data);
@@ -1022,16 +1260,186 @@ async function httpTests() {
   const gateNum = r.data.number;
   st = await getState();
   check('approved gate captain is available', capByNumber(st, gateNum).available === true, capByNumber(st, gateNum));
-  r = await encPost('/api/idphoto', { captainId: 'cap-gate', kind: 'face', delete: true });
-  check('gate captain face delete ok, deleted 1', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
+  // v2.5.5: approval never needs a PROFILE photo (the gate
+  // captain was approved with no capprofile at all), and the
+  // profile photo never gates availability either.
+  r = await encPost('/api/idphoto', { captainId: 'cap-gate', data: profJpeg, kind: 'capprofile' });
+  check('gate captain capprofile upload ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'setAvailable', number: gateNum, available: true });
+  check('setAvailable works with a profile photo', r.status === 200 && r.data.available === true, r.data);
+  r = await encPost('/api/idphoto', { captainId: 'cap-gate', kind: 'capprofile', delete: true });
+  check('gate captain capprofile delete ok', r.status === 200 && r.data.ok === true && r.data.deleted === 1, r.data);
+  r = await action({ action: 'setAvailable', number: gateNum, available: true });
+  check('setAvailable works without a profile photo (never gates)', r.status === 200 && r.data.available === true, r.data);
   st = await getState();
-  check('face delete takes the gate captain offline', capByNumber(st, gateNum).available === false, capByNumber(st, gateNum));
-  r = await action({ action: 'setAvailable', number: gateNum, available: true });
-  check('setAvailable without face photo stays false', r.status === 200 && r.data.available === false, r.data);
-  r = await encPost('/api/idphoto', { captainId: 'cap-gate', data: faceJpeg, kind: 'face' });
-  check('gate captain face re-upload ok', r.status === 200 && r.data.ok === true, r.data);
-  r = await action({ action: 'setAvailable', number: gateNum, available: true });
-  check('setAvailable works once the face photo is back', r.status === 200 && r.data.available === true, r.data);
+  check('capprofile delete keeps the gate captain available', capByNumber(st, gateNum).available === true, capByNumber(st, gateNum));
+
+  // --- v2.5.5 monthly earnings: save(done) records one entry ---
+  const dayMs = 24 * 3600 * 1000;
+  const earnReq = { id: 'req-earn-1', customerName: 'Earn', customerPhone: '01008887777',
+    pickup: 'a', pickupLat: 30.0, pickupLng: 31.0, destination: 'b', price: 45,
+    payment: 'cash', status: 'done', assignedCaptain: gateNum,
+    createdAt: Date.now(), endedAt: Date.now() };
+  r = await action({ action: 'save', req: earnReq });
+  check('save done trip ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  let earnEntries = (st.earnings || []).filter((e) => e.requestId === 'req-earn-1');
+  check('done trip records one earnings entry (fare + captain + time)',
+    earnEntries.length === 1 && earnEntries[0].fare === 45 && earnEntries[0].number === gateNum
+    && earnEntries[0].captainId === 'cap-gate' && earnEntries[0].completedAt > 0, earnEntries);
+  // Re-saving the same done trip never double-counts.
+  r = await action({ action: 'save', req: earnReq });
+  st = await getState();
+  check('re-saving a done trip does not duplicate the entry',
+    (st.earnings || []).filter((e) => e.requestId === 'req-earn-1').length === 1, st.earnings);
+  // A cancelled trip is never recorded.
+  const cancelReq = { id: 'req-earn-2', customerName: 'Earn', customerPhone: '01008887777',
+    pickup: 'a', pickupLat: 30.0, pickupLng: 31.0, destination: 'b', price: 45,
+    payment: 'transfer', status: 'cancelled', assignedCaptain: gateNum,
+    createdAt: Date.now(), endedAt: Date.now() };
+  r = await action({ action: 'save', req: cancelReq });
+  st = await getState();
+  check('cancelled trip records no earnings entry',
+    !(st.earnings || []).some((e) => e.requestId === 'req-earn-2'), st.earnings);
+  // An entry older than 60 days is pruned (never kept).
+  const oldReq = { id: 'req-earn-old', customerName: 'Earn', customerPhone: '01008887777',
+    pickup: 'a', pickupLat: 30.0, pickupLng: 31.0, destination: 'b', price: 30,
+    payment: 'cash', status: 'done', assignedCaptain: gateNum,
+    createdAt: Date.now() - 61 * dayMs, endedAt: Date.now() - 61 * dayMs };
+  r = await action({ action: 'save', req: oldReq });
+  st = await getState();
+  check('60-day-old done trip is pruned (no entry)',
+    !(st.earnings || []).some((e) => e.requestId === 'req-earn-old'), st.earnings);
+  // A 30-day-old done trip is kept.
+  const midReq = { id: 'req-earn-mid', customerName: 'Earn', customerPhone: '01008887777',
+    pickup: 'a', pickupLat: 30.0, pickupLng: 31.0, destination: 'b', price: 30,
+    payment: 'cash', status: 'done', assignedCaptain: gateNum,
+    createdAt: Date.now() - 30 * dayMs, endedAt: Date.now() - 30 * dayMs };
+  r = await action({ action: 'save', req: midReq });
+  st = await getState();
+  earnEntries = (st.earnings || []).filter((e) => e.requestId === 'req-earn-mid');
+  check('30-day-old done trip is kept',
+    earnEntries.length === 1 && earnEntries[0].fare === 30, earnEntries);
+
+  // --- v2.5.5 return-fee surcharge: accept / negotiate / decline (Adam 2026-11-29 17:15) ---
+  // The live store captains (#1 + gateNum) have NO GPS, so no
+  // near captain ever exists here — the 5 continuous minutes are
+  // simulated by saving noNearSince in the past; the next tick
+  // (on the following getState/action) then offers the fee.
+  // Pickup GPS (29.0, 30.0) is deliberately FAR from every
+  // captain with GPS in this store — #1 (30.5, 31.5) and #2
+  // (30.01, 31.01, ~1.5 km from the usual 30.0/31.0 pickup) —
+  // so no near captain exists for these requests.
+  // create() offers to #1 first (number order, no GPS).
+  const surCust = { customerName: 'Sur', customerPhone: '01009998888' };
+  r = await action({ action: 'create', req: Object.assign({ id: 'req-sur-1', pickup: 'a', pickupLat: 29.0, pickupLng: 30.0, destination: 'b', price: 30, payment: 'cash', status: 'waiting', createdAt: Date.now() - 10 * 60 * 1000 }, surCust) });
+  check('surcharge setup: request created + offered', r.status === 200 && r.data.ok === true && r.data.req.status === 'offered', r.data);
+  st = await getState();
+  let sur1 = reqById(st, 'req-sur-1');
+  check('surcharge setup: basePrice = original fare, no offer yet',
+    sur1.basePrice === 30 && sur1.surcharge === 0 && sur1.surchargeOffered === false, sur1);
+  // 6 continuous minutes with no near captain -> the offer appears, price untouched.
+  sur1.noNearSince = Date.now() - 6 * 60 * 1000;
+  r = await action({ action: 'save', req: sur1 });
+  check('surcharge setup: save with past noNearSince ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  sur1 = reqById(st, 'req-sur-1');
+  check('surcharge offered after 5 continuous minutes with no near captain (price unchanged)',
+    sur1.surchargeOffered === true && sur1.price === 30 && sur1.surchargeAt > 0, sur1);
+  // Accept the suggested 20: price = 30 + 20, decliners cleared, re-offered at once.
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-1' });
+  check('acceptSurcharge default 20 ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  sur1 = reqById(st, 'req-sur-1');
+  check('acceptSurcharge: price = base + 20, surcharge kept, re-offered immediately',
+    sur1.price === 50 && sur1.surcharge === 20 && sur1.basePrice === 30
+    && sur1.surchargeOffered === false && sur1.status === 'offered' && sur1.assignedCaptain > 0, sur1);
+  // Accepting again without an offer is refused (no double fee).
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-1' });
+  check('acceptSurcharge without an offer -> not_offered',
+    r.status === 200 && r.data.ok === false && r.data.reason === 'not_offered', r.data);
+  // Decline ("لأ، استنى كده"): the request keeps waiting at the
+  // original price and the offer never reappears for it.
+  r = await action({ action: 'create', req: Object.assign({ id: 'req-sur-2', pickup: 'a', pickupLat: 29.0, pickupLng: 30.0, destination: 'b', price: 30, payment: 'cash', status: 'waiting', createdAt: Date.now() - 10 * 60 * 1000 }, surCust) });
+  check('surcharge decline setup: request 2 created', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  let sur2 = reqById(st, 'req-sur-2');
+  sur2.noNearSince = Date.now() - 6 * 60 * 1000;
+  r = await action({ action: 'save', req: sur2 });
+  st = await getState();
+  sur2 = reqById(st, 'req-sur-2');
+  check('surcharge offered on request 2', sur2.surchargeOffered === true, sur2);
+  r = await action({ action: 'declineSurcharge', requestId: 'req-sur-2' });
+  check('declineSurcharge ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  sur2 = reqById(st, 'req-sur-2');
+  check('declined: offer gone, price unchanged, declined flag set',
+    sur2.surchargeOffered === false && sur2.surchargeDeclined === true && sur2.price === 30, sur2);
+  st = await getState(); // another tick — the offer must NOT come back
+  sur2 = reqById(st, 'req-sur-2');
+  check('declined offer never reappears', sur2.surchargeOffered === false, sur2);
+  // Free the captains (req-1 + req-2) so the next requests get offers.
+  r = await action({ action: 'cancel', requestId: 'req-sur-1', by: 'customer' });
+  check('cancel req-sur-1 ok', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'cancel', requestId: 'req-sur-2', by: 'customer' });
+  check('cancel req-sur-2 ok', r.status === 200 && r.data.ok === true, r.data);
+  // Negotiate: the customer types a different return amount (15).
+  r = await action({ action: 'create', req: Object.assign({ id: 'req-sur-3', pickup: 'a', pickupLat: 29.0, pickupLng: 30.0, destination: 'b', price: 30, payment: 'cash', status: 'waiting', createdAt: Date.now() - 10 * 60 * 1000 }, surCust) });
+  check('surcharge negotiate setup: request 3 created', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  let sur3 = reqById(st, 'req-sur-3');
+  sur3.noNearSince = Date.now() - 6 * 60 * 1000;
+  r = await action({ action: 'save', req: sur3 });
+  st = await getState();
+  sur3 = reqById(st, 'req-sur-3');
+  check('surcharge offered on request 3', sur3.surchargeOffered === true, sur3);
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-3', surcharge: 15 });
+  check('acceptSurcharge negotiated 15 ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  sur3 = reqById(st, 'req-sur-3');
+  check('negotiated: price = base + 15 (not 20)',
+    sur3.price === 45 && sur3.surcharge === 15 && sur3.basePrice === 30, sur3);
+  // Invalid amounts are refused and the offer stays.
+  r = await action({ action: 'create', req: Object.assign({ id: 'req-sur-4', pickup: 'a', pickupLat: 29.0, pickupLng: 30.0, destination: 'b', price: 30, payment: 'cash', status: 'waiting', createdAt: Date.now() - 10 * 60 * 1000 }, surCust) });
+  check('surcharge invalid-amount setup: request 4 created', r.status === 200 && r.data.ok === true, r.data);
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-4' });
+  check('acceptSurcharge before any offer -> not_offered',
+    r.status === 200 && r.data.ok === false && r.data.reason === 'not_offered', r.data);
+  st = await getState();
+  let sur4 = reqById(st, 'req-sur-4');
+  sur4.noNearSince = Date.now() - 6 * 60 * 1000;
+  r = await action({ action: 'save', req: sur4 });
+  st = await getState();
+  sur4 = reqById(st, 'req-sur-4');
+  check('surcharge offered on request 4', sur4.surchargeOffered === true, sur4);
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-4', surcharge: 0 });
+  check('acceptSurcharge 0 -> invalid_surcharge',
+    r.status === 200 && r.data.ok === false && r.data.reason === 'invalid_surcharge', r.data);
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-4', surcharge: -5 });
+  check('acceptSurcharge -5 -> invalid_surcharge',
+    r.status === 200 && r.data.ok === false && r.data.reason === 'invalid_surcharge', r.data);
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-4', surcharge: 'abc' });
+  check('acceptSurcharge "abc" -> invalid_surcharge',
+    r.status === 200 && r.data.ok === false && r.data.reason === 'invalid_surcharge', r.data);
+  st = await getState();
+  sur4 = reqById(st, 'req-sur-4');
+  check('offer survives refused amounts, price unchanged',
+    sur4.surchargeOffered === true && sur4.price === 30, sur4);
+  r = await action({ action: 'acceptSurcharge', requestId: 'req-sur-4' });
+  check('acceptSurcharge default 20 after refusals ok', r.status === 200 && r.data.ok === true, r.data);
+  // The FINAL price (fare + surcharge) is what the monthly
+  // earnings record when the trip completes.
+  st = await getState();
+  sur4 = reqById(st, 'req-sur-4');
+  check('request 4 total is 50 after accept', sur4.price === 50 && sur4.surcharge === 20, sur4);
+  sur4.status = 'done';
+  sur4.endedAt = Date.now();
+  r = await action({ action: 'save', req: sur4 });
+  check('save done surcharge trip ok', r.status === 200 && r.data.ok === true, r.data);
+  st = await getState();
+  earnEntries = (st.earnings || []).filter((e) => e.requestId === 'req-sur-4');
+  check('monthly earnings record the FINAL price (fare + surcharge = 50)',
+    earnEntries.length === 1 && earnEntries[0].fare === 50, earnEntries);
 
   // --- payment validation ---
   r = await action({ action: 'create', req: { id: 'req-bad-pay', customerName: 'X', pickup: 'a', destination: 'b', price: 10, payment: 'visa', status: 'waiting', createdAt: Date.now() } });
